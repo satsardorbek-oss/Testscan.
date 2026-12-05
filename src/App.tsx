@@ -24,7 +24,6 @@ import { AdminUsersModal } from './components/AdminUsersModal.tsx';
 import { SubscriptionModal } from './components/SubscriptionModal.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
-import { IntroTutorialVideo } from './components/IntroTutorialVideo.tsx';
 import { authFetch, setAuthToken, setOnUnauthorized } from './authStore.ts';
 import {
   addLocalStudentResult,
@@ -1551,27 +1550,24 @@ export default function App() {
           )}
 
           {screen === 'home' && (
-            <>
-              <IntroTutorialVideo isAdmin={currentUser?.role === 'admin'} />
-              <HomeView
-                activeTab={homeTab}
-                onTabChange={(tab) => setHomeTab(tab)}
-                tests={tests}
-                classes={classes}
-                loading={testsLoading}
-                error={testsError}
-                onSelectTest={openTestDetail}
-                onNewTest={(preselectedClassId) => {
-                  if (!requireActiveSubClient()) return;
-                  setCreateInitialClassId(preselectedClassId ?? null);
-                  setScreen('create');
-                }}
-                onCreateClass={handleCreateClass}
-                onUpdateClass={handleUpdateClass}
-                onDeleteClass={handleDeleteClass}
-                onRetry={fetchTests}
-              />
-            </>
+            <HomeView
+              activeTab={homeTab}
+              onTabChange={(tab) => setHomeTab(tab)}
+              tests={tests}
+              classes={classes}
+              loading={testsLoading}
+              error={testsError}
+              onSelectTest={openTestDetail}
+              onNewTest={(preselectedClassId) => {
+                if (!requireActiveSubClient()) return;
+                setCreateInitialClassId(preselectedClassId ?? null);
+                setScreen('create');
+              }}
+              onCreateClass={handleCreateClass}
+              onUpdateClass={handleUpdateClass}
+              onDeleteClass={handleDeleteClass}
+              onRetry={fetchTests}
+            />
           )}
 
           {screen === 'create' && (

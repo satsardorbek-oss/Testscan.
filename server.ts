@@ -36,25 +36,7 @@ const __dirname = path.dirname(__filename);
 
 const DATA_DIR = path.resolve(__dirname, 'data');
 const IMAGES_DIR = path.resolve(DATA_DIR, 'images');
-const TUTORIAL_AUDIO_DIR = path.resolve(DATA_DIR, 'tutorial-audio');
-const PROMO_VIDEO_PATH = path.resolve(__dirname, 'promo-media', 'testscan-reklama.mp4');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
-
-const ADMIN_PROMO_SHARE_TEXT = `📊 Qog‘ozda yuzlab testlarni tekshirishdan, CHSB/Olimpiada ballarini qo‘lda qo‘shishdan va Rasch hisoblay olmay vaqt yo‘qotishdan charchadingizmi?
-
-Tanishing — TestScan (testscan.ai.studio) 🔥
-O‘qituvchilar, repetitorlar va o‘quv markazlari uchun yaratilgan tezkor test tekshirish hamda Rasch tahlili ilovasi:
-
-✅ Telefon kamerasi bilan 1 soniyada (hatto internetsiz!) javoblarni o‘qiydi
-✅ Oddiy test (1–150), 45 talik Milliy sertifikat hamda har bir savolga alohida BALL berish (CHSB va Olimpiada)
-✅ Har bir o‘quvchining ism-familiyasi va ID skrinshotini avtomatik saqlab boradi
-✅ Rasmiy Rasch Z/T modeli: Z = (θ − μ)/σ, T = 50 + 10Z, 0–75 ball va A+ dan C (46+) gacha darajalar
-✅ Natijalarni PNG, JPG, PDF, Word va Excel formatlaridan xohlaganingizda yuklab oling
-
-🎁 Mehmonlar uchun: 20 ta varaqni skanerlash + 1 ta test (20 ta varaq) Rasch tahlili MUTLAQO BEPUL!
-
-🌐 Hoziroq loginsiz sinab ko‘ring va telefonga yuklab oling:
-👉 https://testscan.ai.studio`;
 
 interface StoredUser {
   id: string;
@@ -798,115 +780,6 @@ function getGeminiClient(): GoogleGenAI {
       },
     },
   });
-}
-
-// speechMetadata and speechConfig require v1beta (SDK 3.0+ defaults to v1).
-const ttsAi = process.env.GEMINI_API_KEY
-  ? new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-      apiVersion: 'v1beta',
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    })
-  : null;
-
-const TUTORIAL_CHAPTER_SCRIPTS: readonly string[] = [
-  "Qog‘ozda test tekshirib, Rasch qilolmay, o‘quvchilaringizning aniq darajasini aniqlashdan charchadingizmi? Unda bizning TestScan ilovamiz aynan siz uchun! Saytga kirishingiz bilan login va parolsiz darhol ishlaysiz, brauzerdan telefonga ilova qilib o‘rnatib olishingiz ham mumkin.",
-  "Birinchi qadam — bosh sahifadagi Sinflar bo‘limini oching. Sinf yoki guruh nomini yozib, Yangi sinf yarating. Ichiga kirib har bir o‘quvchining familiyasi, ismi va besh xonali ID raqamini kiriting. Shu ID raqam orqali dastur oflayn holatda ham o‘quvchini avtomatik taniydi.",
-  "Ikkinchi qadam — Yangi test tugmasini bosing. Test nomini yozing, kerakli sinfni biriktiring va savollar sonini tanlang: birdan bir yuz elliktagacha oddiy test yoki qirq besh talik Milliy sertifikat formati. So‘ng A, B, C, D doirachalariga to‘g‘ri javob kalitlarini belgilab, saqlang.",
-  "Test yaratilishi bilan yonida A to‘rt formatdagi tayyor Titul varaqasi paydo bo‘ladi. Uni PDF qilib yuklab olib, istalgan printerda chop etasiz. Agar admin ruxsat bergan bo‘lsa, Sozlamalar orqali o‘quv markazingiz logotipi, nomi va telefon raqamini ham varaqaga qo‘shishingiz mumkin.",
-  "Uchinchi qadam — test tugagach, Skanerlash tugmasini bosing. Telefoningiz kamerasini javob varaqasining to‘rt burchagidagi qora kvadratlarga to‘g‘rilang. Dastur bir soniyada, hatto internetsiz ham javoblarni o‘qiydi. Mehmonlarga yigirmata varaq skanerlash mutlaqo bepul!",
-  "Suratga olingandan so‘ng darhol Tekshirish oynasi ochiladi. Bu yerda o‘quvchining ismi, ID raqami va har bir savolga belgilagan javobi ko‘rinadi. Agar o‘quvchi ikkita doirachani belgilagan yoki chala bo‘yagan bo‘lsa, dastur uni alohida ko‘rsatadi va siz bir bosishda tuzatishingiz mumkin.",
-  "Natijalar saqlanishi bilan tahlil oynasi yangilanadi. Siz bitta testdagi yigirmata varaqning barchasini Rasch modeli bo‘yicha bepul tahlil qilishingiz mumkin: savollar qiyinligi, noldan yetmish beshgacha Milliy sertifikat ballari hamda A plyusdan C gacha darajalar avtomatik hisoblanadi.",
-  "Tayyor natijalarni bir tugma bilan chiroyli PDF hisobot yoki Excel jadvali ko‘rinishida yuklab olishingiz mumkin. Sozlamalar bo‘limida esa skanerlangan varaqalar rasmini telefon xotirasida saqlash va barcha testlarni zaxira fayl qilib eksport yoki tiklash imkoniyati mavjud.",
-  "Yigirmata bepul skanerdan keyin cheksiz ishlash uchun ilova ichidagi Telegram havolasi orqali adminga yozing — sizga Login, Parol va bir oylik yoki bir yillik promokod beriladi. Eski testlaringiz yo‘qolmaydi. Bizning ilovadan foydalaning, hoziroq yuklab oling!",
-];
-
-const tutorialAudioInFlight = new Map<number, Promise<Buffer | null>>();
-
-async function getOrGenerateTutorialAudio(chapterIndex: number): Promise<Buffer | null> {
-  if (
-    !Number.isInteger(chapterIndex) ||
-    chapterIndex < 0 ||
-    chapterIndex >= TUTORIAL_CHAPTER_SCRIPTS.length
-  ) {
-    return null;
-  }
-
-  if (!fs.existsSync(TUTORIAL_AUDIO_DIR)) {
-    fs.mkdirSync(TUTORIAL_AUDIO_DIR, { recursive: true });
-  }
-
-  const filePath = path.join(TUTORIAL_AUDIO_DIR, `uz2-ch-${chapterIndex}-v2.wav`);
-  if (fs.existsSync(filePath)) {
-    try {
-      const existing = fs.readFileSync(filePath);
-      if (existing.length > 44) {
-        return existing;
-      }
-    } catch {
-      // regenerate below
-    }
-  }
-
-  const existingPromise = tutorialAudioInFlight.get(chapterIndex);
-  if (existingPromise) {
-    return existingPromise;
-  }
-
-  const job = (async (): Promise<Buffer | null> => {
-    if (!ttsAi) return null;
-    try {
-      const scriptText = TUTORIAL_CHAPTER_SCRIPTS[chapterIndex];
-      const response = await ttsAi.models.generateContent({
-        model: 'gemini-3.8-flash-lite-tts',
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                text: scriptText,
-                speechMetadata: {
-                  style: 'Warm, articulate, confident Uzbek male educator speaking clearly in standard Uzbek at a calm instructional pace',
-                },
-              },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: 'Puck' },
-            },
-          },
-        },
-      });
-
-      const base64Audio =
-        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (!base64Audio) return null;
-
-      const wavBuffer = Buffer.from(base64Audio, 'base64');
-      if (wavBuffer.length <= 44) return null;
-
-      const tmpPath = `${filePath}.${crypto.randomUUID()}.tmp`;
-      fs.writeFileSync(tmpPath, wavBuffer);
-      fs.renameSync(tmpPath, filePath);
-      return wavBuffer;
-    } catch (err) {
-      console.error(`Tutorial TTS error (chapter ${chapterIndex}):`, err);
-      return null;
-    } finally {
-      tutorialAudioInFlight.delete(chapterIndex);
-    }
-  })();
-
-  tutorialAudioInFlight.set(chapterIndex, job);
-  return job;
 }
 
 interface ImageInputPart {
@@ -1682,24 +1555,6 @@ async function startServer(): Promise<void> {
     db.telegram_contact = sanitized;
     writeDb(db);
     res.json({ telegramContact: sanitized });
-  });
-
-  app.get('/api/admin/promo-video/download', requireAuth, requireAdmin, (_req, res) => {
-    if (!fs.existsSync(PROMO_VIDEO_PATH)) {
-      res.status(404).json({ error: 'Reklama videosi topilmadi.' });
-      return;
-    }
-    res.setHeader('Cache-Control', 'no-store');
-    res.download(PROMO_VIDEO_PATH, 'TestScan-Reklama-testscan.ai.studio.mp4', (err) => {
-      if (err && !res.headersSent) {
-        res.status(500).json({ error: 'Videoni yuklab olishda xatolik yuz berdi.' });
-      }
-    });
-  });
-
-  app.get('/api/admin/promo-text', requireAuth, requireAdmin, (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({ text: ADMIN_PROMO_SHARE_TEXT });
   });
 
   // User subscription status & single-use promo redemption
@@ -2993,30 +2848,6 @@ async function startServer(): Promise<void> {
     db.results = db.results.filter((r) => r.id !== req.params.resultId);
     const updated = recomputeTestRaschAndPersist(db, req.params.testId);
     res.json(updated);
-  });
-
-  // Serve cached Uzbek spoken narration audio for the 6-chapter onboarding tutorial video
-  app.get('/api/tutorial/audio/:chapter', async (req, res) => {
-    const chapterIndex = Number.parseInt(req.params.chapter, 10);
-    if (
-      !Number.isInteger(chapterIndex) ||
-      chapterIndex < 0 ||
-      chapterIndex >= TUTORIAL_CHAPTER_SCRIPTS.length
-    ) {
-      res.status(404).json({ error: 'Bo‘lim topilmadi.' });
-      return;
-    }
-
-    const wavBuffer = await getOrGenerateTutorialAudio(chapterIndex);
-    if (!wavBuffer) {
-      res.status(503).json({ error: 'Ovozli tushuntirish hozircha mavjud emas.' });
-      return;
-    }
-
-    res.setHeader('Content-Type', 'audio/wav');
-    res.setHeader('Content-Length', String(wavBuffer.length));
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-    res.send(wavBuffer);
   });
 
   const httpServer = http.createServer(app);

@@ -54,22 +54,6 @@ export default defineConfig(() => {
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {
-              urlPattern: ({url}) =>
-                url.pathname.startsWith('/tutorial-audio/') ||
-                url.pathname.startsWith('/api/tutorial/audio/'),
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'tutorial-audio-cache',
-                expiration: {
-                  maxEntries: 30,
-                  maxAgeSeconds: 60 * 60 * 24 * 30,
-                },
-                cacheableResponse: {
-                  statuses: [200],
-                },
-              },
-            },
-            {
               urlPattern: ({url}) => url.pathname.startsWith('/api/'),
               handler: 'NetworkOnly',
             },

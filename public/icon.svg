@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#1e3a8a" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <!-- Answer Sheet Card -->
+  <rect x="116" y="88" width="244" height="336" rx="28" fill="#ffffff" />
+  <!-- Header stripe -->
+  <rect x="148" y="124" width="136" height="18" rx="9" fill="#0f172a" />
+  <rect x="148" y="156" width="84" height="10" rx="5" fill="#94a3b8" />
+  <!-- Row 1 -->
+  <circle cx="164" cy="208" r="15" fill="#2563eb" />
+  <circle cx="206" cy="208" r="15" fill="none" stroke="#cbd5e1" stroke-width="5" />
+  <circle cx="248" cy="208" r="15" fill="none" stroke="#cbd5e1" stroke-width="5" />
+  <circle cx="290" cy="208" r="15" fill="none" stroke="#cbd5e1" stroke-width="5" />
+  <!-- Row 2 -->
+  <circle cx="164" cy="260" r="15" fill="none" stroke="#cbd5e1" stroke-width="5" />
+  <circle cx="206" cy="260" r="15" fill="none" stroke="#cbd5e1" stroke-width="5" />
+  <circle cx="248" cy="260" r="15" fill="#2563eb" />
+  <circle cx="290" cy="260" r="15" fill="none" stroke="#cbd5e1" stroke-width="5" />
+  <!-- Row 3 -->
+  <circle cx="164" cy="312" r="15" fill="none" stroke="#cbd5e1" stroke-width="5" />
+  <circle cx="206" cy="312" r="15" fill="#2563eb" />
+  <circle cx="248" cy="312" r="15" fill="none" stroke="#cbd5e1" stroke-width="5" />
+  <circle cx="290" cy="312" r="15" fill="none" stroke="#cbd5e1" stroke-width="5" />
+  <!-- Row 4 -->
+  <circle cx="164" cy="364" r="15" fill="none" stroke="#cbd5e1" stroke-width="5" />
+  <circle cx="206" cy="364" r="15" fill="none" stroke="#cbd5e1" stroke-width="5" />
+  <circle cx="248" cy="364" r="15" fill="none" stroke="#cbd5e1" stroke-width="5" />
+  <circle cx="290" cy="364" r="15" fill="#2563eb" />
+  <!-- Scan Checkmark Badge -->
+  <circle cx="356" cy="364" r="68" fill="#10b981" stroke="#0f172a" stroke-width="10" />
+  <path d="M326 364 L348 386 L388 340" fill="none" stroke="#ffffff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

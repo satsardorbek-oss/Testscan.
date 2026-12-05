@@ -6,6 +6,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
+import { Pool } from 'pg';
 import { computeRaschJMLE } from './src/rasch.ts';
 import {
   calculateWeightedScore,
@@ -37,6 +38,17 @@ const __dirname = path.dirname(__filename);
 const DATA_DIR = path.resolve(__dirname, 'data');
 const IMAGES_DIR = path.resolve(DATA_DIR, 'images');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
+
+const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
+const pgPool = DATABASE_URL
+  ? new Pool({
+      connectionString: DATABASE_URL,
+      ssl:
+        DATABASE_URL.includes('localhost') || DATABASE_URL.includes('127.0.0.1')
+          ? false
+          : { rejectUnauthorized: false },
+    })
+  : null;
 
 interface StoredUser {
   id: string;
@@ -594,6 +606,42 @@ function checkGuestAiRateLimit(ip: string): boolean {
   return true;
 }
 
+function emptyDatabaseState(): DatabaseState {
+  return {
+    tests: [],
+    results: [],
+    classes: [],
+    settings: { save_scanned_images: false },
+    users: [],
+    user_settings: {},
+    sessions: [],
+    promo_codes: [],
+    telegram_contact: '',
+  };
+}
+
+function normalizeDatabaseState(parsed: Partial<DatabaseState> | null | undefined): DatabaseState {
+  if (!parsed || typeof parsed !== 'object') {
+    return emptyDatabaseState();
+  }
+  return {
+    tests: Array.isArray(parsed.tests) ? parsed.tests : [],
+    results: Array.isArray(parsed.results) ? parsed.results : [],
+    classes: Array.isArray(parsed.classes) ? parsed.classes : [],
+    settings: {
+      save_scanned_images: Boolean(parsed.settings?.save_scanned_images),
+    },
+    users: Array.isArray(parsed.users) ? parsed.users : [],
+    user_settings:
+      parsed.user_settings && typeof parsed.user_settings === 'object'
+        ? parsed.user_settings
+        : {},
+    sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+    promo_codes: Array.isArray(parsed.promo_codes) ? parsed.promo_codes : [],
+    telegram_contact: sanitizeTelegramContact(parsed.telegram_contact),
+  };
+}
+
 function ensureStorage(): void {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -602,62 +650,139 @@ function ensureStorage(): void {
     fs.mkdirSync(IMAGES_DIR, { recursive: true });
   }
   if (!fs.existsSync(DB_FILE)) {
-    const initialDb: DatabaseState = {
-      tests: [],
-      results: [],
-      classes: [],
-      settings: {
-        save_scanned_images: false,
-      },
-      users: [],
-      user_settings: {},
-      sessions: [],
-      promo_codes: [],
-      telegram_contact: '',
-    };
-    fs.writeFileSync(DB_FILE, JSON.stringify(initialDb, null, 2), 'utf-8');
+    fs.writeFileSync(DB_FILE, JSON.stringify(emptyDatabaseState(), null, 2), 'utf-8');
   }
 }
 
-function readDb(): DatabaseState {
+function readDbFromDisk(): DatabaseState {
   ensureStorage();
   try {
     const raw = fs.readFileSync(DB_FILE, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<DatabaseState>;
-    return {
-      tests: Array.isArray(parsed.tests) ? parsed.tests : [],
-      results: Array.isArray(parsed.results) ? parsed.results : [],
-      classes: Array.isArray(parsed.classes) ? parsed.classes : [],
-      settings: {
-        save_scanned_images: Boolean(parsed.settings?.save_scanned_images),
-      },
-      users: Array.isArray(parsed.users) ? parsed.users : [],
-      user_settings:
-        parsed.user_settings && typeof parsed.user_settings === 'object'
-          ? parsed.user_settings
-          : {},
-      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-      promo_codes: Array.isArray(parsed.promo_codes) ? parsed.promo_codes : [],
-      telegram_contact: sanitizeTelegramContact(parsed.telegram_contact),
-    };
+    return normalizeDatabaseState(parsed);
   } catch {
-    return {
-      tests: [],
-      results: [],
-      classes: [],
-      settings: { save_scanned_images: false },
-      users: [],
-      user_settings: {},
-      sessions: [],
-      promo_codes: [],
-      telegram_contact: '',
-    };
+    return emptyDatabaseState();
   }
+}
+
+let cachedDbState: DatabaseState | null = null;
+let pgWriteChain: Promise<void> = Promise.resolve();
+
+async function initStorage(): Promise<void> {
+  ensureStorage();
+  const diskState = readDbFromDisk();
+
+  if (!pgPool) {
+    cachedDbState = diskState;
+    return;
+  }
+
+  try {
+    await pgPool.query(`
+      CREATE TABLE IF NOT EXISTS testscan_state (
+        id TEXT PRIMARY KEY,
+        payload JSONB NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS testscan_images (
+        filename TEXT PRIMARY KEY,
+        mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
+        data BYTEA NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+
+    const existingRes = await pgPool.query<{ payload: Partial<DatabaseState> }>(
+      `SELECT payload FROM testscan_state WHERE id = 'main' LIMIT 1`
+    );
+
+    if (existingRes.rows.length > 0) {
+      const normalized = normalizeDatabaseState(existingRes.rows[0].payload);
+      cachedDbState = normalized;
+      fs.writeFileSync(DB_FILE, JSON.stringify(normalized, null, 2), 'utf-8');
+      console.log('Loaded TestScan state from PostgreSQL.');
+    } else {
+      cachedDbState = diskState;
+      await pgPool.query(
+        `INSERT INTO testscan_state (id, payload, updated_at)
+         VALUES ('main', $1::jsonb, NOW())
+         ON CONFLICT (id) DO NOTHING`,
+        [JSON.stringify(diskState)]
+      );
+      console.log('Initialized PostgreSQL state from local storage.');
+    }
+  } catch (err) {
+    console.error('PostgreSQL init error, falling back to local disk storage:', err);
+    cachedDbState = diskState;
+  }
+}
+
+function readDb(): DatabaseState {
+  if (cachedDbState === null) {
+    cachedDbState = readDbFromDisk();
+  }
+  return structuredClone(cachedDbState);
 }
 
 function writeDb(state: DatabaseState): void {
   ensureStorage();
-  fs.writeFileSync(DB_FILE, JSON.stringify(state, null, 2), 'utf-8');
+  const normalized = normalizeDatabaseState(state);
+  cachedDbState = structuredClone(normalized);
+  const serialized = JSON.stringify(normalized, null, 2);
+  fs.writeFileSync(DB_FILE, serialized, 'utf-8');
+
+  if (pgPool) {
+    pgWriteChain = pgWriteChain
+      .then(async () => {
+        await pgPool.query(
+          `INSERT INTO testscan_state (id, payload, updated_at)
+           VALUES ('main', $1::jsonb, NOW())
+           ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+          [serialized]
+        );
+      })
+      .catch((err) => {
+        console.error('PostgreSQL writeDb error:', err);
+      });
+  }
+}
+
+function persistImageFile(filename: string, buffer: Buffer, mimeType: string): void {
+  ensureStorage();
+  const targetPath = path.resolve(IMAGES_DIR, filename);
+  if (!targetPath.startsWith(IMAGES_DIR + path.sep)) return;
+  fs.writeFileSync(targetPath, buffer);
+
+  if (pgPool) {
+    pgPool
+      .query(
+        `INSERT INTO testscan_images (filename, mime_type, data, created_at)
+         VALUES ($1, $2, $3, NOW())
+         ON CONFLICT (filename) DO UPDATE SET mime_type = EXCLUDED.mime_type, data = EXCLUDED.data`,
+        [filename, mimeType || 'image/jpeg', buffer]
+      )
+      .catch((err) => {
+        console.error('PostgreSQL image save error:', err);
+      });
+  }
+}
+
+function deleteImageFile(filename: string): void {
+  const imgPath = path.resolve(IMAGES_DIR, filename);
+  if (imgPath.startsWith(IMAGES_DIR + path.sep) && fs.existsSync(imgPath)) {
+    try {
+      fs.unlinkSync(imgPath);
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+  if (pgPool) {
+    pgPool
+      .query(`DELETE FROM testscan_images WHERE filename = $1`, [filename])
+      .catch((err) => {
+        console.error('PostgreSQL image delete error:', err);
+      });
+  }
 }
 
 function normalizeMcLetter(
@@ -1080,7 +1205,7 @@ async function scanMilliy45SheetWithRetry(
 }
 
 async function startServer(): Promise<void> {
-  ensureStorage();
+  await initStorage();
 
   const app = express();
   app.set('trust proxy', 1);
@@ -1644,16 +1769,12 @@ async function startServer(): Promise<void> {
   });
 
   // Serve saved scanned sheet images safely (authenticated + ownership + path confinement)
-  app.get('/api/images/:filename', requireAuth, (req, res) => {
+  app.get('/api/images/:filename', requireAuth, async (req, res) => {
     const authUser = (req as express.Request & { authUser: PublicUser }).authUser;
     const safeName = path.basename(req.params.filename);
     const fullPath = path.resolve(IMAGES_DIR, safeName);
     if (!fullPath.startsWith(IMAGES_DIR + path.sep)) {
       res.status(400).json({ error: 'Noto‘g‘ri fayl yo‘li.' });
-      return;
-    }
-    if (!fs.existsSync(fullPath)) {
-      res.status(404).json({ error: 'Rasm topilmadi.' });
       return;
     }
 
@@ -1675,7 +1796,35 @@ async function startServer(): Promise<void> {
       }
     }
 
-    res.sendFile(fullPath);
+    if (fs.existsSync(fullPath)) {
+      res.sendFile(fullPath);
+      return;
+    }
+
+    if (pgPool) {
+      try {
+        const imgRes = await pgPool.query<{ mime_type: string; data: Buffer }>(
+          `SELECT mime_type, data FROM testscan_images WHERE filename = $1 LIMIT 1`,
+          [safeName]
+        );
+        if (imgRes.rows.length > 0) {
+          const row = imgRes.rows[0];
+          try {
+            ensureStorage();
+            fs.writeFileSync(fullPath, row.data);
+          } catch {
+            // ignore local disk cache write errors
+          }
+          res.setHeader('Content-Type', row.mime_type || 'image/jpeg');
+          res.send(row.data);
+          return;
+        }
+      } catch (err) {
+        console.error('PostgreSQL image read error:', err);
+      }
+    }
+
+    res.status(404).json({ error: 'Rasm topilmadi.' });
   });
 
   // Per-user settings endpoints
@@ -2090,11 +2239,8 @@ async function startServer(): Promise<void> {
           try {
             const ext = match[1].includes('png') ? 'png' : 'jpg';
             const filename = `id-${crypto.randomUUID()}.${ext}`;
-            const targetPath = path.resolve(IMAGES_DIR, filename);
-            if (targetPath.startsWith(IMAGES_DIR + path.sep)) {
-              fs.writeFileSync(targetPath, Buffer.from(match[2], 'base64'));
-              syncedIdentityUrl = `/api/images/${filename}`;
-            }
+            persistImageFile(filename, Buffer.from(match[2], 'base64'), match[1]);
+            syncedIdentityUrl = `/api/images/${filename}`;
           } catch {
             // ignore crop write error
           }
@@ -2695,11 +2841,8 @@ async function startServer(): Promise<void> {
           const ext = match?.[1]?.includes('png') ? 'png' : 'jpg';
           const rawData = match ? match[2] : imgStr;
           const filename = `${crypto.randomUUID()}.${ext}`;
-          const targetPath = path.resolve(IMAGES_DIR, filename);
-          if (targetPath.startsWith(IMAGES_DIR + path.sep)) {
-            fs.writeFileSync(targetPath, Buffer.from(rawData, 'base64'));
-            savedImageUrls.push(`/api/images/${filename}`);
-          }
+          persistImageFile(filename, Buffer.from(rawData, 'base64'), match?.[1] || 'image/jpeg');
+          savedImageUrls.push(`/api/images/${filename}`);
         } catch (err) {
           console.error('Image save error:', err);
         }
@@ -2718,11 +2861,8 @@ async function startServer(): Promise<void> {
         const ext = match?.[1]?.includes('png') ? 'png' : 'jpg';
         const rawData = match ? match[2] : cropStr;
         const filename = `id-${crypto.randomUUID()}.${ext}`;
-        const targetPath = path.resolve(IMAGES_DIR, filename);
-        if (targetPath.startsWith(IMAGES_DIR + path.sep)) {
-          fs.writeFileSync(targetPath, Buffer.from(rawData, 'base64'));
-          identityCropUrl = `/api/images/${filename}`;
-        }
+        persistImageFile(filename, Buffer.from(rawData, 'base64'), match?.[1] || 'image/jpeg');
+        identityCropUrl = `/api/images/${filename}`;
       } catch (err) {
         console.error('Identity crop save error:', err);
       }
@@ -2835,14 +2975,7 @@ async function startServer(): Promise<void> {
 
     for (const url of toDelete) {
       const filename = path.basename(url);
-      const imgPath = path.resolve(IMAGES_DIR, filename);
-      if (imgPath.startsWith(IMAGES_DIR + path.sep) && fs.existsSync(imgPath)) {
-        try {
-          fs.unlinkSync(imgPath);
-        } catch {
-          // ignore cleanup failure
-        }
-      }
+      deleteImageFile(filename);
     }
 
     db.results = db.results.filter((r) => r.id !== req.params.resultId);

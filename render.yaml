@@ -12,3 +12,10 @@ services:
         generateValue: true
       - key: GEMINI_API_KEY
         sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_CODE
+        sync: false
+      - key: ADMIN_PASSCODE
+        sync: false
+

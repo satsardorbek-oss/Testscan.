@@ -11,7 +11,8 @@ export function getSheetGridDimensions(sheetsPerPage: SheetsPerPage): {
   cols: number;
   rows: number;
 } {
-  if (sheetsPerPage === 2) return { cols: 1, rows: 2 };
+  // 2 sheets per page uses Landscape (Albomniy) side-by-side layout
+  if (sheetsPerPage === 2) return { cols: 2, rows: 1 };
   if (sheetsPerPage === 4) return { cols: 2, rows: 2 };
   if (sheetsPerPage === 6) return { cols: 2, rows: 3 };
   return { cols: 1, rows: 1 };
@@ -116,8 +117,9 @@ export async function downloadOmrSheetPdf(
   const { canvas, vbW, vbH } = await rasterizeSheetSvg(svgEl, renderScale);
 
   const imgData = canvas.toDataURL('image/png');
+  const isLandscape = sheetsPerPage === 2;
   const doc = new jsPDF({
-    orientation: 'portrait',
+    orientation: isLandscape ? 'landscape' : 'portrait',
     unit: 'mm',
     format: 'a4',
   });
@@ -125,7 +127,7 @@ export async function downloadOmrSheetPdf(
   const pageW = doc.internal.pageSize.getWidth();
   const pageH = doc.internal.pageSize.getHeight();
   const margin = 5;
-  const gap = sheetsPerPage === 1 ? 0 : 4;
+  const gap = sheetsPerPage === 1 ? 0 : isLandscape ? 6 : 4;
   const { cols, rows } = getSheetGridDimensions(sheetsPerPage);
 
   const cellW = (pageW - margin * 2 - gap * (cols - 1)) / cols;
@@ -177,11 +179,12 @@ export async function downloadOmrSheetPng(
   if (sheetsPerPage === 1) {
     outCanvas = singleCanvas;
   } else {
-    // High-res A4 portrait sheet (200 DPI: 1654 x 2339) with tiled sheets & dashed cut lines
-    const pageW = 1654;
-    const pageH = 2339;
+    // High-res A4 sheet at 200 DPI: Landscape (2339 x 1654) for 2 sheets, Portrait (1654 x 2339) for 4/6 sheets
+    const isLandscape = sheetsPerPage === 2;
+    const pageW = isLandscape ? 2339 : 1654;
+    const pageH = isLandscape ? 1654 : 2339;
     const margin = 40;
-    const gap = 30;
+    const gap = isLandscape ? 44 : 30;
     const { cols, rows } = getSheetGridDimensions(sheetsPerPage);
 
     outCanvas = document.createElement('canvas');
@@ -262,17 +265,21 @@ export function OmrSheetCanvas({
   const useMilliy = safeCount === 45 && isMilliy45;
   const tpl = getOmrTemplate(safeCount, useMilliy);
 
-  const brandName = branding?.centerName?.trim() ?? '';
-  const leftEdgeBrand = brandName ? brandName.toUpperCase().slice(0, 26) : 'TESTSCAN';
-  const shortTitle = title.trim() ? title.trim().slice(0, 28) : useMilliy ? 'Milliy 45' : 'Titul';
-  const rightEdgeLabel = `${safeCount} talik (${shortTitle})`;
+  const brandName = (branding?.centerName?.trim() || 'TESTSCAN').toUpperCase().slice(0, 24);
+  const hasLogo = Boolean(branding?.centerLogoDataUrl);
+  const shortTitle = title.trim() ? title.trim().slice(0, 34) : '';
+  const countLabel = useMilliy ? '45 savol (Milliy)' : `${safeCount} savol`;
   const displayAriaTitle = title.trim()
     ? title.trim()
     : `${safeCount} talik javob varag‘i`;
 
-  // Left-margin vertical binary strip (clean horizontal bars like ZipGrade sheet ID)
+  // Left-margin vertical binary strip (sheet format identification bits)
   const barStartY = useMilliy ? 740 : 730;
   const barPitch = 28;
+
+  const mastheadLeft = tpl.nameCropRect.x;
+  const mastheadRight = tpl.nameCropRect.x + tpl.nameCropRect.w;
+  const mastheadRuleY = useMilliy ? 44 : 48;
 
   return (
     <svg
@@ -310,22 +317,7 @@ export function OmrSheetCanvas({
         />
       )}
 
-      {/* Left Vertical Rotated Brand Label */}
-      <text
-        x={64}
-        y={390}
-        textAnchor="middle"
-        fill="#0f172a"
-        fontSize={22}
-        fontWeight={700}
-        letterSpacing="2.5"
-        fontFamily="monospace"
-        transform="rotate(-90 64 390)"
-      >
-        {leftEdgeBrand}
-      </text>
-
-      {/* Left Margin Horizontal Binary Code Bars */}
+      {/* Left Margin Binary Code Strip */}
       <g>
         {tpl.codeBits.map((bit, idx) => (
           <rect
@@ -333,88 +325,110 @@ export function OmrSheetCanvas({
             x={32}
             y={barStartY + idx * barPitch}
             width={34}
-            height={bit === 1 ? 13 : 6}
-            fill={bit === 1 ? '#000000' : '#000000'}
-            opacity={bit === 1 ? 1 : 0.16}
+            height={bit === 1 ? 12 : 5}
+            fill="#000000"
+            opacity={bit === 1 ? 1 : 0.14}
           />
         ))}
       </g>
 
-      {/* Right Vertical Rotated Spec Label */}
-      <text
-        x={936}
-        y={360}
-        textAnchor="middle"
-        fill="#0f172a"
-        fontSize={22}
-        fontWeight={600}
-        fontFamily="sans-serif"
-        transform="rotate(-90 936 360)"
-      >
-        {rightEdgeLabel}
-      </text>
-
-      {/* Sharp ZipGrade-style Top Identity Boxes (labels above boxes, rx=0) */}
+      {/* Clean Minimal Academic Header Line (pure monochrome, zero heavy blocks) */}
       <g>
-        {/* Optional center logo tucked cleanly top-right inside safe band */}
-        {branding?.centerLogoDataUrl && (
-          <image
-            href={branding.centerLogoDataUrl}
-            x={856}
-            y={74}
-            width={52}
-            height={52}
-            preserveAspectRatio="xMidYMid meet"
-          />
-        )}
-
         <text
-          x={tpl.nameCropRect.x}
-          y={tpl.nameCropRect.y - 12}
-          fill="#0f172a"
-          fontSize={23}
+          x={mastheadLeft}
+          y={mastheadRuleY - 10}
+          fill="#111827"
+          fontSize={16}
+          fontWeight={800}
+          letterSpacing="1.8"
+          fontFamily="sans-serif"
+        >
+          {brandName}
+        </text>
+        <text
+          x={hasLogo ? mastheadRight - 42 : mastheadRight}
+          y={mastheadRuleY - 10}
+          textAnchor="end"
+          fill="#475569"
+          fontSize={13.5}
           fontWeight={600}
           fontFamily="sans-serif"
         >
-          Ism va Familiya
+          {shortTitle ? `${shortTitle} · ${countLabel}` : `Javob varag‘i · ${countLabel}`}
+        </text>
+        <line
+          x1={mastheadLeft}
+          y1={mastheadRuleY}
+          x2={mastheadRight}
+          y2={mastheadRuleY}
+          stroke="#1e293b"
+          strokeWidth={1.2}
+        />
+        {hasLogo && branding?.centerLogoDataUrl && (
+          <image
+            href={branding.centerLogoDataUrl}
+            x={mastheadRight - 34}
+            y={mastheadRuleY - 34}
+            width={32}
+            height={32}
+            preserveAspectRatio="xMidYMid meet"
+          />
+        )}
+      </g>
+
+      {/* Clean Rounded Monochrome Identity Boxes */}
+      <g>
+        {/* Ism va Familiya */}
+        <text
+          x={tpl.nameCropRect.x + 2}
+          y={tpl.nameCropRect.y - 7}
+          fill="#334155"
+          fontSize={12.5}
+          fontWeight={700}
+          letterSpacing="0.5"
+          fontFamily="sans-serif"
+        >
+          ISM VA FAMILIYA
         </text>
         <rect
           x={tpl.nameCropRect.x}
           y={tpl.nameCropRect.y}
           width={tpl.nameCropRect.w}
           height={tpl.nameCropRect.h}
-          rx={0}
+          rx={5}
           fill="#ffffff"
-          stroke="#000000"
-          strokeWidth={2.4}
+          stroke="#1e293b"
+          strokeWidth={1.5}
         />
 
+        {/* Sinf */}
         <text
-          x={tpl.classBoxRect.x}
-          y={tpl.classBoxRect.y - 11}
-          fill="#0f172a"
-          fontSize={23}
-          fontWeight={600}
+          x={tpl.classBoxRect.x + 2}
+          y={tpl.classBoxRect.y - 7}
+          fill="#334155"
+          fontSize={12.5}
+          fontWeight={700}
+          letterSpacing="0.5"
           fontFamily="sans-serif"
         >
-          Sinf
+          SINF
         </text>
         <rect
           x={tpl.classBoxRect.x}
           y={tpl.classBoxRect.y}
           width={tpl.classBoxRect.w}
           height={tpl.classBoxRect.h}
-          rx={0}
+          rx={5}
           fill="#ffffff"
-          stroke="#000000"
-          strokeWidth={2.4}
+          stroke="#1e293b"
+          strokeWidth={1.5}
         />
         {classNameLabel.trim() && (
           <text
             x={tpl.classBoxRect.x + 14}
-            y={tpl.classBoxRect.y + tpl.classBoxRect.h / 2 + 7}
-            fill="#64748b"
-            fontSize={20}
+            y={tpl.classBoxRect.y + tpl.classBoxRect.h / 2 + 6.5}
+            fill="#475569"
+            fontSize={19}
             fontWeight={500}
             fontFamily="sans-serif"
           >
@@ -422,97 +436,228 @@ export function OmrSheetCanvas({
           </text>
         )}
 
+        {/* ID / Variant */}
         <text
-          x={tpl.idBoxRect.x}
-          y={tpl.idBoxRect.y - 11}
-          fill="#0f172a"
-          fontSize={23}
-          fontWeight={600}
+          x={tpl.idBoxRect.x + 2}
+          y={tpl.idBoxRect.y - 7}
+          fill="#334155"
+          fontSize={12.5}
+          fontWeight={700}
+          letterSpacing="0.5"
           fontFamily="sans-serif"
         >
-          ID / Variant
+          ID / VARIANT
         </text>
         <rect
           x={tpl.idBoxRect.x}
           y={tpl.idBoxRect.y}
           width={tpl.idBoxRect.w}
           height={tpl.idBoxRect.h}
-          rx={0}
+          rx={5}
           fill="#ffffff"
-          stroke="#000000"
-          strokeWidth={2.4}
+          stroke="#1e293b"
+          strokeWidth={1.5}
         />
       </g>
 
-      {/* Borderless Clean Answer Bubble Columns */}
-      {tpl.mcColumnBoxes.map((col, colIdx) => (
-        <g key={colIdx}>
-          {col.rows.map((row) => (
-            <g key={row.qNum}>
+      {/* Clean Airy Answer Columns (subtle thin frame, light letter headers, 5-row guides) */}
+      {tpl.mcColumnBoxes.map((col, colIdx) => {
+        const headerFontSize = tpl.mcColumnBoxes.length >= 5 ? 11.5 : 13;
+        const headerBaseY = useMilliy ? col.headerY : col.y - 9;
+        const ruleY = useMilliy ? col.y + 20 : col.y - 3;
+
+        return (
+          <g key={colIdx}>
+            {/* Light Column Letter Headers (no heavy box) */}
+            <text
+              x={col.rows[0]?.labelX ?? col.x + 24}
+              y={headerBaseY}
+              textAnchor="end"
+              fill="#64748b"
+              fontSize={11.5}
+              fontWeight={700}
+              fontFamily="sans-serif"
+            >
+              №
+            </text>
+            {col.headers.map((h) => (
               <text
-                x={row.labelX}
-                y={row.cy + (safeCount <= 20 ? 8 : 5)}
-                textAnchor="end"
-                fill="#000000"
-                fontSize={safeCount <= 20 ? 25 : safeCount <= 60 ? 18 : safeCount <= 120 ? 14.5 : 12.5}
-                fontWeight={600}
+                key={h.label}
+                x={h.cx}
+                y={headerBaseY}
+                textAnchor="middle"
+                fill="#111827"
+                fontSize={headerFontSize}
+                fontWeight={700}
                 fontFamily="sans-serif"
               >
-                {row.qNum}
+                {h.label}
               </text>
-              {row.bubbles.map((b) => (
-                <g key={`${row.qNum}-${b.value}`}>
-                  <circle
-                    cx={b.cx}
-                    cy={b.cy}
-                    r={b.r}
-                    fill="#ffffff"
-                    stroke="#64748b"
-                    strokeWidth={1.5}
-                  />
+            ))}
+            <line
+              x1={col.x + 6}
+              y1={ruleY}
+              x2={col.x + col.w - 4}
+              y2={ruleY}
+              stroke="#cbd5e1"
+              strokeWidth={1}
+            />
+
+            {/* Rows with subtle 5-question guide hairlines */}
+            {col.rows.map((row, rIdx) => {
+              const rowR = row.bubbles[0]?.r ?? 11;
+              const nextRow = col.rows[rIdx + 1];
+              const showGroupRule = Boolean(nextRow) && row.qNum % 5 === 0;
+              const dividerY = nextRow ? (row.cy + nextRow.cy) / 2 : row.cy + rowR + 6;
+
+              return (
+                <g key={row.qNum}>
                   <text
-                    x={b.cx}
-                    y={b.cy + (b.r >= 15 ? 5.5 : 3.8)}
-                    textAnchor="middle"
-                    fill="#64748b"
-                    fontSize={b.r >= 15 ? 16 : b.r >= 11 ? 11.5 : 9.5}
-                    fontWeight={500}
+                    x={row.labelX}
+                    y={row.cy + (safeCount <= 20 ? 7.5 : 4.5)}
+                    textAnchor="end"
+                    fill="#111827"
+                    fontSize={safeCount <= 20 ? 23 : safeCount <= 60 ? 17 : safeCount <= 120 ? 14 : 12}
+                    fontWeight={700}
                     fontFamily="sans-serif"
                   >
-                    {b.label}
+                    {row.qNum}
                   </text>
+                  {row.bubbles.map((b) => (
+                    <g key={`${row.qNum}-${b.value}`}>
+                      <circle
+                        cx={b.cx}
+                        cy={b.cy}
+                        r={b.r}
+                        fill="#ffffff"
+                        stroke="#334155"
+                        strokeWidth={1.4}
+                      />
+                      <text
+                        x={b.cx}
+                        y={b.cy + (b.r >= 15 ? 5.5 : 3.8)}
+                        textAnchor="middle"
+                        fill="#64748b"
+                        fontSize={b.r >= 15 ? 15.5 : b.r >= 11 ? 11.5 : 9.5}
+                        fontWeight={500}
+                        fontFamily="sans-serif"
+                      >
+                        {b.label}
+                      </text>
+                    </g>
+                  ))}
+                  {showGroupRule && (
+                    <line
+                      x1={col.x + 6}
+                      y1={dividerY}
+                      x2={col.x + col.w - 4}
+                      y2={dividerY}
+                      stroke="#e2e8f0"
+                      strokeWidth={0.9}
+                    />
+                  )}
                 </g>
-              ))}
-            </g>
-          ))}
-        </g>
-      ))}
+              );
+            })}
+          </g>
+        );
+      })}
 
       {/* 45-Question Milliy Sertifikat Open-Ended Section (36-45 a/b + ✓/✗) */}
       {useMilliy && (
         <g>
+          <line x1={112} y1={654} x2={296} y2={654} stroke="#cbd5e1" strokeWidth={1} />
           <text
-            x={500}
-            y={660}
+            x={504}
+            y={658.5}
             textAnchor="middle"
-            fill="#0f172a"
-            fontSize={13.5}
+            fill="#111827"
+            fontSize={12.5}
             fontWeight={700}
+            letterSpacing="0.5"
             fontFamily="sans-serif"
           >
-            36–45 YOZMA JAVOBLAR VA BAHOLASH (✓ / ✗)
+            36–45 YOZMA JAVOBLAR VA TEKSHIRUV (✓ / ✗)
           </text>
+          <line x1={712} y1={654} x2={896} y2={654} stroke="#cbd5e1" strokeWidth={1} />
 
-          {tpl.openBoxes.map((row) => {
+          {tpl.openSectionRects.map((sec, idx) => (
+            <g key={idx}>
+              <rect
+                x={sec.x}
+                y={sec.y}
+                width={sec.w}
+                height={sec.h}
+                rx={6}
+                fill="#ffffff"
+                stroke="#334155"
+                strokeWidth={1.3}
+              />
+              <line
+                x1={sec.x}
+                y1={sec.y + 30}
+                x2={sec.x + sec.w}
+                y2={sec.y + 30}
+                stroke="#cbd5e1"
+                strokeWidth={1}
+              />
+              <text
+                x={sec.x + 18}
+                y={sec.headerY}
+                textAnchor="middle"
+                fill="#475569"
+                fontSize={11.5}
+                fontWeight={700}
+                fontFamily="sans-serif"
+              >
+                №
+              </text>
+              <text
+                x={sec.x + 150}
+                y={sec.headerY}
+                textAnchor="middle"
+                fill="#475569"
+                fontSize={11.5}
+                fontWeight={700}
+                fontFamily="sans-serif"
+              >
+                Yozma javob
+              </text>
+              <text
+                x={sec.x + 334}
+                y={sec.headerY}
+                textAnchor="middle"
+                fill="#475569"
+                fontSize={11.5}
+                fontWeight={700}
+                fontFamily="sans-serif"
+              >
+                Tekshiruv
+              </text>
+            </g>
+          ))}
+
+          {tpl.openBoxes.map((row, idx) => {
             const qA = tpl.questions[row.itemIndexA];
             const qB = tpl.questions[row.itemIndexB];
+            const isLastInCol = idx % 5 === 4;
             return (
               <g key={row.qNum}>
+                {!isLastInCol && (
+                  <line
+                    x1={row.x + 8}
+                    y1={row.y + row.h}
+                    x2={row.x + row.w - 8}
+                    y2={row.y + row.h}
+                    stroke="#e2e8f0"
+                    strokeWidth={0.9}
+                  />
+                )}
                 <text
                   x={row.x + 18}
                   y={row.y + row.h / 2 + 5}
                   textAnchor="middle"
-                  fill="#000000"
+                  fill="#111827"
                   fontSize={16}
                   fontWeight={700}
                   fontFamily="sans-serif"
@@ -523,10 +668,10 @@ export function OmrSheetCanvas({
                 <text
                   x={row.boxA.x - 16}
                   y={row.boxA.y + 25}
-                  fill="#0f172a"
+                  fill="#334155"
                   fontSize={12.5}
                   fontWeight={600}
-                  fontFamily="monospace"
+                  fontFamily="sans-serif"
                 >
                   a)
                 </text>
@@ -535,19 +680,19 @@ export function OmrSheetCanvas({
                   y={row.boxA.y}
                   width={row.boxA.w}
                   height={row.boxA.h}
-                  rx={0}
+                  rx={4}
                   fill="#ffffff"
-                  stroke="#000000"
-                  strokeWidth={1.6}
+                  stroke="#334155"
+                  strokeWidth={1.3}
                 />
 
                 <text
                   x={row.boxB.x - 16}
                   y={row.boxB.y + 25}
-                  fill="#0f172a"
+                  fill="#334155"
                   fontSize={12.5}
                   fontWeight={600}
-                  fontFamily="monospace"
+                  fontFamily="sans-serif"
                 >
                   b)
                 </text>
@@ -556,19 +701,19 @@ export function OmrSheetCanvas({
                   y={row.boxB.y}
                   width={row.boxB.w}
                   height={row.boxB.h}
-                  rx={0}
+                  rx={4}
                   fill="#ffffff"
-                  stroke="#000000"
-                  strokeWidth={1.6}
+                  stroke="#334155"
+                  strokeWidth={1.3}
                 />
 
                 <text
                   x={row.x + 266}
                   y={qA.bubbles[0].cy + 4}
-                  fill="#0f172a"
+                  fill="#334155"
                   fontSize={12}
-                  fontWeight={700}
-                  fontFamily="monospace"
+                  fontWeight={600}
+                  fontFamily="sans-serif"
                 >
                   a:
                 </text>
@@ -579,8 +724,8 @@ export function OmrSheetCanvas({
                       cy={b.cy}
                       r={b.r}
                       fill="#ffffff"
-                      stroke="#64748b"
-                      strokeWidth={1.5}
+                      stroke="#334155"
+                      strokeWidth={1.4}
                     />
                     <text
                       x={b.cx}
@@ -598,10 +743,10 @@ export function OmrSheetCanvas({
                 <text
                   x={row.x + 266}
                   y={qB.bubbles[0].cy + 4}
-                  fill="#0f172a"
+                  fill="#334155"
                   fontSize={12}
-                  fontWeight={700}
-                  fontFamily="monospace"
+                  fontWeight={600}
+                  fontFamily="sans-serif"
                 >
                   b:
                 </text>
@@ -612,8 +757,8 @@ export function OmrSheetCanvas({
                       cy={b.cy}
                       r={b.r}
                       fill="#ffffff"
-                      stroke="#64748b"
-                      strokeWidth={1.5}
+                      stroke="#334155"
+                      strokeWidth={1.4}
                     />
                     <text
                       x={b.cx}
@@ -632,6 +777,61 @@ export function OmrSheetCanvas({
           })}
         </g>
       )}
+
+      {/* Quiet Monochrome Footer Legend */}
+      <g>
+        <line x1={mastheadLeft} y1={1294} x2={mastheadRight} y2={1294} stroke="#cbd5e1" strokeWidth={0.9} />
+        <circle cx={mastheadLeft + 10} cy={1313} r={7.5} fill="#111827" stroke="#111827" strokeWidth={1.2} />
+        <text
+          x={mastheadLeft + 24}
+          y={1317}
+          fill="#334155"
+          fontSize={11.5}
+          fontWeight={600}
+          fontFamily="sans-serif"
+        >
+          To‘g‘ri bo‘yash
+        </text>
+
+        <circle cx={mastheadLeft + 148} cy={1313} r={7.5} fill="#ffffff" stroke="#64748b" strokeWidth={1.2} />
+        <path
+          d={`M ${mastheadLeft + 143} 1313 L ${mastheadLeft + 147} 1317 L ${mastheadLeft + 153} 1309`}
+          fill="none"
+          stroke="#334155"
+          strokeWidth={1.4}
+        />
+        <circle cx={mastheadLeft + 172} cy={1313} r={7.5} fill="#ffffff" stroke="#64748b" strokeWidth={1.2} />
+        <path
+          d={`M ${mastheadLeft + 168} 1309 L ${mastheadLeft + 176} 1317 M ${mastheadLeft + 176} 1309 L ${mastheadLeft + 168} 1317`}
+          fill="none"
+          stroke="#334155"
+          strokeWidth={1.4}
+        />
+        <text
+          x={mastheadLeft + 186}
+          y={1317}
+          fill="#64748b"
+          fontSize={11.5}
+          fontWeight={500}
+          fontFamily="sans-serif"
+        >
+          Xato
+        </text>
+
+        <text
+          x={mastheadRight}
+          y={1317}
+          textAnchor="end"
+          fill="#64748b"
+          fontSize={11}
+          fontWeight={600}
+          fontFamily="sans-serif"
+        >
+          {branding?.centerPhone?.trim()
+            ? `${branding.centerPhone.trim().slice(0, 20)} · TestScan`
+            : 'TestScan · A4'}
+        </text>
+      </g>
     </svg>
   );
 }
@@ -669,28 +869,32 @@ export function OmrPrintablePage({
   }
 
   const { cols } = getSheetGridDimensions(sheetsPerPage);
+  const isLandscape = sheetsPerPage === 2;
 
   return (
-    <div
-      className={`grid gap-2 sm:gap-3 ${cols === 2 ? 'grid-cols-2' : 'grid-cols-1'}`}
-    >
-      {Array.from({ length: sheetsPerPage }, (_, idx) => (
-        <div
-          key={idx}
-          className={`bg-white border border-dashed border-slate-300 p-1 flex items-center justify-center ${
-            sheetsPerPage === 2 ? 'max-w-[54%] mx-auto w-full' : 'w-full'
-          }`}
-        >
-          <OmrSheetCanvas
-            svgRef={idx === 0 ? primarySvgRef : undefined}
-            questionCount={questionCount}
-            isMilliy45={isMilliy45}
-            title={title}
-            classNameLabel={classNameLabel}
-            branding={branding}
-          />
-        </div>
-      ))}
-    </div>
+    <>
+      {isLandscape && (
+        <style>{`@media print { @page { size: A4 landscape; margin: 6mm; } }`}</style>
+      )}
+      <div
+        className={`grid gap-2 sm:gap-3 ${cols === 2 ? 'grid-cols-2' : 'grid-cols-1'}`}
+      >
+        {Array.from({ length: sheetsPerPage }, (_, idx) => (
+          <div
+            key={idx}
+            className="bg-white border border-dashed border-slate-300 p-1 flex items-center justify-center w-full"
+          >
+            <OmrSheetCanvas
+              svgRef={idx === 0 ? primarySvgRef : undefined}
+              questionCount={questionCount}
+              isMilliy45={isMilliy45}
+              title={title}
+              classNameLabel={classNameLabel}
+              branding={branding}
+            />
+          </div>
+        ))}
+      </div>
+    </>
   );
 }

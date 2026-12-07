@@ -644,7 +644,7 @@ export function ReviewScanView({
       )}
 
       {/* Sticky Confirm Action Bar */}
-      <div className="fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 p-3">
+      <div className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 p-3">
         <div className="max-w-4xl mx-auto flex items-center gap-2.5">
           <button
             type="button"

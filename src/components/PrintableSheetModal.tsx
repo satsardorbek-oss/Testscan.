@@ -96,7 +96,7 @@ export function PrintableSheetModal({
               id="printable-sheet-title"
               className="text-base font-semibold font-display"
             >
-              Titul javob varag‘i (A4 Knijniy)
+              Titul javob varag‘i ({sheetsPerPage === 2 ? 'A4 Albomniy · 2 ta' : 'A4 Knijniy'})
             </h2>
             <p className="text-xs text-white/80 mt-0.5">
               Savol sonini (1–150) va sahifa joylashuvini tanlab PNG yoki PDF yuklab oling.
@@ -231,10 +231,10 @@ export function PrintableSheetModal({
             )}
           </div>
 
-          {/* Multi-Per-Page Selector (Portrait Knijniy Tiling) */}
+          {/* Multi-Per-Page Selector (2 ta = Landscape Albomniy, 1/4/6 ta = Portrait Knijniy) */}
           <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-slate-700">
-              1 ta A4 sahifada (knijniy) nechta titul sig‘sin:
+              1 ta A4 sahifada nechta titul sig‘sin:
             </span>
             <div className="flex flex-wrap items-center gap-1.5">
               {SHEETS_PER_PAGE_OPTIONS.map((cnt) => (
@@ -248,7 +248,7 @@ export function PrintableSheetModal({
                       : 'bg-white border-slate-300 text-slate-700 hover:border-[#0F294A]'
                   }`}
                 >
-                  {cnt} ta / sahifa
+                  {cnt === 2 ? '2 ta (Albomniy)' : `${cnt} ta / sahifa`}
                 </button>
               ))}
             </div>
@@ -256,8 +256,12 @@ export function PrintableSheetModal({
         </div>
       </div>
 
-      {/* Vector-Exact Portrait Printable OMR Sheet(s) */}
-      <div className="print-only-sheet max-w-[210mm] mx-auto bg-white text-black p-3 sm:p-5 rounded-xl border border-slate-300 shadow-lg">
+      {/* Vector-Exact Printable OMR Sheet(s) */}
+      <div
+        className={`print-only-sheet ${
+          sheetsPerPage === 2 ? 'print-landscape max-w-[297mm]' : 'max-w-[210mm]'
+        } mx-auto bg-white text-black p-3 sm:p-5 rounded-xl border border-slate-300 shadow-lg`}
+      >
         <OmrPrintablePage
           sheetsPerPage={sheetsPerPage}
           primarySvgRef={svgRef}

@@ -117,7 +117,6 @@ function isNetworkUnavailableError(err: unknown): boolean {
 export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [currentUser, setCurrentUser] = useState<PublicUser | null>(null);
-  const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
 
   const [screen, setScreen] = useState<Screen>('home');
   const [homeTab, setHomeTab] = useState<HomeTab>('tests');
@@ -211,7 +210,6 @@ export default function App() {
       const res = await authFetch('/api/auth/status');
       if (res.ok) {
         const data = (await res.json()) as AuthStatusResponse;
-        setNeedsAdminSetup(Boolean(data.needsAdminSetup));
         if (typeof data.telegramContact === 'string') {
           setTelegramContact(data.telegramContact);
         }
@@ -489,12 +487,12 @@ export default function App() {
   }, [activeVaultCode, authChecked, currentUser]);
 
   useEffect(() => {
-    if (authChecked && (!needsAdminSetup || currentUser)) {
+    if (authChecked) {
       fetchTests();
       fetchSettings();
       refreshStorageStats(activeVaultCode);
     }
-  }, [activeVaultCode, authChecked, currentUser, fetchTests, fetchSettings, needsAdminSetup, refreshStorageStats]);
+  }, [activeVaultCode, authChecked, fetchTests, fetchSettings, refreshStorageStats]);
 
   // Automatic background sync when phone reconnects to the internet
   useEffect(() => {
@@ -606,7 +604,6 @@ export default function App() {
     await saveLastSessionUser(user);
     await migrateGuestVaultToUser(user.code);
     requestPersistentPhoneStorage().catch(() => {});
-    setNeedsAdminSetup(false);
     setShowAuthModal(false);
     if (typeof nextTelegramContact === 'string') {
       setTelegramContact(nextTelegramContact);
@@ -1364,18 +1361,6 @@ export default function App() {
     );
   }
 
-  if (needsAdminSetup && !currentUser) {
-    return (
-      <>
-        <LoginView
-          needsAdminSetup={true}
-          onAuthenticated={handleAuthenticated}
-        />
-        <OfflineIndicator />
-      </>
-    );
-  }
-
   const effectiveBranding = resolveEffectiveBranding(currentUser, settings);
 
   return (
@@ -1760,7 +1745,7 @@ export default function App() {
       {/* Guest Unlock / Login + Promo Code Modal */}
       {showAuthModal && !currentUser && (
         <LoginView
-          needsAdminSetup={needsAdminSetup}
+          needsAdminSetup={false}
           isModal={true}
           reason={authModalReason}
           telegramContact={telegramContact}
@@ -1785,7 +1770,7 @@ export default function App() {
       )}
 
       {/* Fixed Bottom Navigation Bar (ZipGrade Navy & White Style) */}
-      {screen !== 'camera' && (
+      {screen !== 'camera' && screen !== 'create' && screen !== 'review' && (
         <nav
           aria-label="Asosiy navigatsiya"
           className="no-print fixed bottom-0 left-0 right-0 z-30 bg-white border-t border-slate-200"

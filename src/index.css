@@ -54,6 +54,10 @@
     margin: 0 auto !important;
   }
 
+  .print-only-sheet.print-landscape svg {
+    max-height: 194mm !important;
+  }
+
   .print-page-break {
     page-break-after: always;
     break-after: page;

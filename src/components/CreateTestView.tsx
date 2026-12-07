@@ -271,22 +271,33 @@ export function CreateTestView({
   };
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-6 pb-24 sm:pb-8">
-      {/* Top Back Bar */}
-      <div className="no-print flex items-center justify-between gap-3">
+    <form onSubmit={handleSubmit} className="space-y-6 pb-28 sm:pb-10">
+      {/* Top Action Bar */}
+      <div className="no-print sticky top-[52px] z-20 -mx-3 sm:-mx-6 px-3 sm:px-6 py-2.5 bg-white/95 sm:bg-slate-50/95 backdrop-blur-md border-b border-slate-200 flex items-center justify-between gap-3">
         <button
           type="button"
           onClick={onBack}
-          className="min-h-[44px] px-3 -ml-3 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 inline-flex items-center gap-2 text-sm font-medium transition-colors"
+          className="min-h-[42px] px-3 -ml-2 rounded-xl text-slate-700 hover:text-slate-900 hover:bg-slate-100 inline-flex items-center gap-2 text-sm font-medium transition-colors"
         >
           <ArrowLeft className="w-4 h-4" />
           <span>Orqaga</span>
         </button>
-        {isSheetReady && (
-          <span className="text-xs font-mono tabular-nums text-slate-500">
-            Belgilandi: {filledCount} / {mcKeyCount}
-          </span>
-        )}
+
+        <div className="flex items-center gap-2.5">
+          {isSheetReady && (
+            <span className="hidden xs:inline text-xs font-mono tabular-nums text-slate-600">
+              {filledCount} / {mcKeyCount}
+            </span>
+          )}
+          <button
+            type="submit"
+            disabled={submitting || !isSheetReady}
+            className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0F294A] text-white text-xs sm:text-sm font-semibold hover:bg-[#173B6B] disabled:opacity-45 inline-flex items-center gap-1.5 transition-colors shadow-xs whitespace-nowrap shrink-0"
+          >
+            <Check className="w-4 h-4" />
+            <span>{submitting ? 'Saqlanmoqda...' : 'Testni saqlash'}</span>
+          </button>
+        </div>
       </div>
 
       <div className="no-print">
@@ -500,7 +511,7 @@ export function CreateTestView({
             <div className="no-print flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
               <div>
                 <h2 className="text-base font-semibold text-slate-900">
-                  Titul varaqasi ({effectiveCount} ta savol · A4 Knijniy)
+                  Titul varaqasi ({effectiveCount} ta savol · {sheetsPerPage === 2 ? 'A4 Albomniy' : 'A4 Knijniy'})
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
                   {selectedClass ? `${selectedClass.name} · ` : ''}Kamera uchun 4 burchak kodli
@@ -560,13 +571,17 @@ export function CreateTestView({
                         : 'bg-slate-50 border-slate-200 text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    {cnt} ta
+                    {cnt === 2 ? '2 ta (Albomniy)' : `${cnt} ta`}
                   </button>
                 ))}
               </div>
             </div>
 
-            <div className="print-only-sheet rounded-xl border border-slate-200 bg-white p-2 sm:p-3 overflow-hidden">
+            <div
+              className={`print-only-sheet ${
+                sheetsPerPage === 2 ? 'print-landscape' : ''
+              } rounded-xl border border-slate-200 bg-white p-2 sm:p-3 overflow-hidden`}
+            >
               <OmrPrintablePage
                 sheetsPerPage={sheetsPerPage}
                 primarySvgRef={svgRef}
@@ -678,7 +693,7 @@ export function CreateTestView({
       )}
 
       {/* Sticky Bottom Action Bar on Mobile / Clean Footer on Desktop */}
-      <div className="no-print fixed bottom-0 left-0 right-0 z-30 sm:static bg-white/95 sm:bg-transparent backdrop-blur-md sm:backdrop-blur-none border-t sm:border-t-0 border-slate-200 p-3 sm:p-0">
+      <div className="no-print fixed bottom-0 left-0 right-0 z-40 sm:static bg-white/95 sm:bg-transparent backdrop-blur-md sm:backdrop-blur-none border-t sm:border-t-0 border-slate-200 p-3 sm:p-0">
         <div className="max-w-6xl mx-auto flex items-center justify-end gap-3">
           <button
             type="button"

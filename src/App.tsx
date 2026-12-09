@@ -48,6 +48,7 @@ import {
   markLocalTestDeleted,
   migrateGuestVaultToUser,
   removePendingMutation,
+  renameLocalVaultCode,
   requestPersistentPhoneStorage,
   saveLastSessionUser,
   saveLocalClassesSnapshot,
@@ -142,6 +143,7 @@ export default function App() {
   const [showAdminUsersModal, setShowAdminUsersModal] = useState(false);
   const [showSubscriptionModal, setShowSubscriptionModal] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
+  const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
   const [authModalReason, setAuthModalReason] = useState<AuthPromptReason>('manual_login');
   const [guestTrialUsed, setGuestTrialUsedState] = useState(0);
   const [guestTrialLimit, setGuestTrialLimit] = useState(GUEST_TRIAL_LIMIT);
@@ -210,6 +212,7 @@ export default function App() {
       const res = await authFetch('/api/auth/status');
       if (res.ok) {
         const data = (await res.json()) as AuthStatusResponse;
+        setNeedsAdminSetup(Boolean(data.needsAdminSetup));
         if (typeof data.telegramContact === 'string') {
           setTelegramContact(data.telegramContact);
         }
@@ -569,6 +572,16 @@ export default function App() {
   const openAuthModal = useCallback((reason: AuthPromptReason) => {
     setAuthModalReason(reason);
     setShowAuthModal(true);
+    authFetch('/api/auth/status')
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = (await res.json()) as AuthStatusResponse;
+        setNeedsAdminSetup(Boolean(data.needsAdminSetup));
+        if (typeof data.telegramContact === 'string') {
+          setTelegramContact(data.telegramContact);
+        }
+      })
+      .catch(() => {});
   }, []);
 
   const canStartScanClient = useCallback((): boolean => {
@@ -595,12 +608,26 @@ export default function App() {
     []
   );
 
+  const handleAdminCredentialsUpdated = useCallback(
+    async (token: string, updatedUser: PublicUser, previousCode: string) => {
+      setAuthToken(token);
+      if (previousCode && previousCode !== updatedUser.code) {
+        await renameLocalVaultCode(previousCode, updatedUser.code).catch(() => {});
+      }
+      await saveLastSessionUser(updatedUser).catch(() => {});
+      setCurrentUser(updatedUser);
+      setNowMs(Date.now());
+    },
+    []
+  );
+
   const handleAuthenticated = async (
     token: string,
     user: PublicUser,
     nextTelegramContact?: string
   ) => {
     setAuthToken(token);
+    setNeedsAdminSetup(false);
     await saveLastSessionUser(user);
     await migrateGuestVaultToUser(user.code);
     requestPersistentPhoneStorage().catch(() => {});
@@ -1745,7 +1772,7 @@ export default function App() {
       {/* Guest Unlock / Login + Promo Code Modal */}
       {showAuthModal && !currentUser && (
         <LoginView
-          needsAdminSetup={false}
+          needsAdminSetup={needsAdminSetup}
           isModal={true}
           reason={authModalReason}
           telegramContact={telegramContact}
@@ -1765,6 +1792,7 @@ export default function App() {
           currentUser={currentUser}
           telegramContact={telegramContact}
           onTelegramContactUpdated={(next) => setTelegramContact(next)}
+          onAdminCredentialsUpdated={handleAdminCredentialsUpdated}
           onClose={() => setShowAdminUsersModal(false)}
         />
       )}

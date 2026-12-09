@@ -1540,3 +1540,39 @@ export async function migrateGuestVaultToUser(
   return { migratedTests, migratedClasses, migratedResults };
 }
 
+export async function renameLocalVaultCode(oldCode: string, newCode: string): Promise<void> {
+  const fromCode = oldCode.trim().toUpperCase();
+  const toCode = newCode.trim().toUpperCase();
+  if (!fromCode || !toCode || fromCode === toCode) return;
+
+  const sourceVault = await readVault(fromCode);
+  const hasContent =
+    Object.keys(sourceVault.classes).length > 0 ||
+    Object.keys(sourceVault.tests).length > 0 ||
+    Object.keys(sourceVault.details).length > 0 ||
+    Object.keys(sourceVault.images).length > 0 ||
+    sourceVault.pendingMutations.length > 0;
+
+  if (!hasContent) return;
+
+  const destVault = await readVault(toCode);
+  destVault.classes = { ...sourceVault.classes, ...destVault.classes };
+  destVault.tests = { ...sourceVault.tests, ...destVault.tests };
+  destVault.details = { ...sourceVault.details, ...destVault.details };
+  destVault.images = { ...sourceVault.images, ...destVault.images };
+  destVault.pendingUploadClassIds = Array.from(
+    new Set([...sourceVault.pendingUploadClassIds, ...destVault.pendingUploadClassIds])
+  );
+  destVault.pendingUploadTestIds = Array.from(
+    new Set([...sourceVault.pendingUploadTestIds, ...destVault.pendingUploadTestIds])
+  );
+  destVault.pendingUploadResultIds = Array.from(
+    new Set([...sourceVault.pendingUploadResultIds, ...destVault.pendingUploadResultIds])
+  );
+  destVault.pendingMutations = [...sourceVault.pendingMutations, ...destVault.pendingMutations];
+  if (sourceVault.settings.center_name || sourceVault.settings.center_logo_data_url || sourceVault.settings.save_scanned_images) {
+    destVault.settings = { ...sourceVault.settings, ...destVault.settings };
+  }
+  await writeVault(destVault);
+}
+

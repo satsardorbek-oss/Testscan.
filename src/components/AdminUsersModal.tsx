@@ -35,6 +35,11 @@ interface AdminUsersModalProps {
   currentUser: PublicUser;
   telegramContact: string;
   onTelegramContactUpdated: (nextContact: string) => void;
+  onAdminCredentialsUpdated?: (
+    token: string,
+    updatedUser: PublicUser,
+    previousCode: string
+  ) => void | Promise<void>;
   onClose: () => void;
 }
 
@@ -50,13 +55,28 @@ export function AdminUsersModal({
   currentUser,
   telegramContact,
   onTelegramContactUpdated,
+  onAdminCredentialsUpdated,
   onClose,
 }: AdminUsersModalProps) {
   const [activeTab, setActiveTab] = useState<'users' | 'promos' | 'video'>('users');
 
   const [users, setUsers] = useState<PublicUser[]>([]);
+  const [envPasscodeConfigured, setEnvPasscodeConfigured] = useState(false);
+  const [hasDatabase, setHasDatabase] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Admin own login & password change state
+  const [adminCredsOpen, setAdminCredsOpen] = useState(false);
+  const [adminCodeInput, setAdminCodeInput] = useState(currentUser.code);
+  const [adminNameInput, setAdminNameInput] = useState(currentUser.full_name);
+  const [adminCurrentPassword, setAdminCurrentPassword] = useState('');
+  const [adminNewPassword, setAdminNewPassword] = useState('');
+  const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
+  const [showAdminCurrentPass, setShowAdminCurrentPass] = useState(false);
+  const [showAdminNewPass, setShowAdminNewPass] = useState(false);
+  const [savingAdminCreds, setSavingAdminCreds] = useState(false);
+  const [adminCredsSuccess, setAdminCredsSuccess] = useState<string | null>(null);
 
   // Create form state
   const [code, setCode] = useState('');
@@ -74,8 +94,9 @@ export function AdminUsersModal({
   } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Inline password reset & delete confirm state
+  // Inline password/login reset & delete confirm state
   const [resetUserId, setResetUserId] = useState<string | null>(null);
+  const [resetCodeVal, setResetCodeVal] = useState('');
   const [resetPasswordVal, setResetPasswordVal] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
@@ -102,6 +123,10 @@ export function AdminUsersModal({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Foydalanuvchilarni yuklab bo‘lmadi.');
       setUsers(data.users ?? []);
+      setEnvPasscodeConfigured(Boolean(data.envPasscodeConfigured));
+      if (typeof data.hasDatabase === 'boolean') {
+        setHasDatabase(data.hasDatabase);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Xatolik yuz berdi.');
     } finally {
@@ -131,13 +156,87 @@ export function AdminUsersModal({
     if (isOpen) {
       setTgInput(telegramContact);
       setTgSavedOk(false);
+      setAdminCodeInput(currentUser.code);
+      setAdminNameInput(currentUser.full_name);
+      setAdminCurrentPassword('');
+      setAdminNewPassword('');
+      setAdminConfirmPassword('');
+      setAdminCredsSuccess(null);
       loadUsers();
       loadPromos();
       setError(null);
     }
-  }, [isOpen, telegramContact, loadUsers, loadPromos]);
+  }, [isOpen, currentUser.code, currentUser.full_name, telegramContact, loadUsers, loadPromos]);
 
   if (!isOpen) return null;
+
+  const handleSaveAdminCredentials = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setAdminCredsSuccess(null);
+
+    const cleanCode = adminCodeInput.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (cleanCode.length < 2 || cleanCode.length > 24) {
+      setError('Admin login kodi 2–24 ta harf yoki raqamdan iborat bo‘lsin.');
+      return;
+    }
+    if (!adminCurrentPassword) {
+      setError('Tasdiqlash uchun joriy parolingizni kiriting.');
+      return;
+    }
+    if (adminNewPassword.length > 0 && adminNewPassword.length < 6) {
+      setError('Yangi parol kamida 6 ta belgidan iborat bo‘lishi kerak.');
+      return;
+    }
+    if (adminNewPassword !== adminConfirmPassword) {
+      setError('Yangi parol va tasdiqlash paroli mos kelmadi.');
+      return;
+    }
+
+    setSavingAdminCreds(true);
+    try {
+      const previousCode = currentUser.code;
+      const res = await authFetch('/api/admin/credentials', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          current_password: adminCurrentPassword,
+          new_code: cleanCode,
+          new_password: adminNewPassword,
+          full_name: adminNameInput.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Admin ma’lumotlarini yangilab bo‘lmadi.');
+
+      const updatedUser = data.user as PublicUser;
+      const nextToken = data.token as string;
+      if (typeof data.envPasscodeConfigured === 'boolean') {
+        setEnvPasscodeConfigured(data.envPasscodeConfigured);
+      }
+      if (typeof data.hasDatabase === 'boolean') {
+        setHasDatabase(data.hasDatabase);
+      }
+      await onAdminCredentialsUpdated?.(nextToken, updatedUser, previousCode);
+
+      setIssuedCreds({
+        fullName: updatedUser.full_name,
+        code: updatedUser.code,
+        password: adminNewPassword || adminCurrentPassword,
+      });
+      setAdminCurrentPassword('');
+      setAdminNewPassword('');
+      setAdminConfirmPassword('');
+      setAdminCredsSuccess(
+        `Saqlandi! Yangi login: ${updatedUser.code}${adminNewPassword ? ' va yangi parol o‘rnatildi' : ''}.`
+      );
+      await loadUsers();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Admin ma’lumotlarini saqlashda xatolik.');
+    } finally {
+      setSavingAdminCreds(false);
+    }
+  };
 
   const handleCreateUser = async (e: FormEvent) => {
     e.preventDefault();
@@ -228,27 +327,45 @@ export function AdminUsersModal({
   };
 
   const handleSaveResetPassword = async (user: PublicUser) => {
-    if (resetPasswordVal.length < 6) {
+    const cleanNextCode = resetCodeVal.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (cleanNextCode.length < 2 || cleanNextCode.length > 24) {
+      setError('Kirish kodi 2–24 ta harf yoki raqamdan iborat bo‘lsin.');
+      return;
+    }
+    if (resetPasswordVal.length > 0 && resetPasswordVal.length < 6) {
       setError('Yangi parol kamida 6 ta belgidan iborat bo‘lsin.');
+      return;
+    }
+    if (!resetPasswordVal && cleanNextCode === user.code) {
+      setError('Yangi login kodi yoki yangi parolni kiriting.');
       return;
     }
     setBusyUserId(user.id);
     setError(null);
     try {
+      const payload: { code?: string; password?: string } = {};
+      if (cleanNextCode !== user.code) payload.code = cleanNextCode;
+      if (resetPasswordVal.length > 0) payload.password = resetPasswordVal;
+
       const res = await authFetch(`/api/admin/users/${user.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: resetPasswordVal }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Parolni yangilab bo‘lmadi.');
+      if (!res.ok) throw new Error(data.error || 'Ma’lumotlarni yangilab bo‘lmadi.');
 
-      setIssuedCreds({
-        fullName: user.full_name,
-        code: user.code,
-        password: resetPasswordVal,
-      });
+      const updated = data.user as PublicUser;
+      setUsers((prev) => prev.map((u) => (u.id === user.id ? updated : u)));
+      if (resetPasswordVal) {
+        setIssuedCreds({
+          fullName: updated.full_name,
+          code: updated.code,
+          password: resetPasswordVal,
+        });
+      }
       setResetUserId(null);
+      setResetCodeVal('');
       setResetPasswordVal('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Xatolik.');
@@ -462,6 +579,175 @@ export function AdminUsersModal({
 
           {activeTab === 'users' && (
             <>
+              {/* Admin Self-Service Login & Password Card */}
+              <div className="rounded-2xl border border-[#0F294A]/20 bg-[#0F294A]/[0.03] overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setAdminCredsOpen((prev) => !prev)}
+                  className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#0F294A]/[0.04] transition-colors"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-xl bg-[#0F294A] text-white flex items-center justify-center shrink-0">
+                      <KeyRound className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900">
+                        Admin login va parolini o‘zgartirish
+                      </p>
+                      <p className="text-xs text-slate-500 truncate">
+                        Hozirgi login: <strong className="font-mono text-slate-800">{currentUser.code}</strong>
+                      </p>
+                    </div>
+                  </div>
+                  <span className="text-xs font-semibold text-[#0F294A] shrink-0 px-2.5 py-1 rounded-lg bg-white border border-slate-200">
+                    {adminCredsOpen ? 'Yopish' : 'O‘zgartirish'}
+                  </span>
+                </button>
+
+                {adminCredsOpen && (
+                  <form
+                    onSubmit={handleSaveAdminCredentials}
+                    className="px-4 pb-4 pt-2 border-t border-slate-200/80 space-y-3 bg-white/70"
+                  >
+                    {(!hasDatabase || envPasscodeConfigured) && (
+                      <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 leading-relaxed">
+                        {!hasDatabase && (
+                          <p>
+                            Serverda PostgreSQL (<code>DATABASE_URL</code>) ulanmagan: Render qayta
+                            yuklanganda disk tozalanishi mumkin. Doimiy saqlash uchun Render Environment
+                            bo‘limiga <code>DATABASE_URL</code> yoki <code>ADMIN_CODE</code> /{' '}
+                            <code>ADMIN_PASSCODE</code> kiriting.
+                          </p>
+                        )}
+                        {envPasscodeConfigured && (
+                          <p className={!hasDatabase ? 'mt-1' : ''}>
+                            Server muhitida <code>ADMIN_PASSCODE</code> yoqilgan: bu yerdagi yangi login
+                            va parol darhol ishlaydi, lekin Render Environment‘dagi{' '}
+                            <code>ADMIN_PASSCODE</code> ham zaxira sifatida faol qoladi.
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {adminCredsSuccess && (
+                      <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800">
+                        {adminCredsSuccess}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          Yangi admin login kodi
+                        </label>
+                        <input
+                          type="text"
+                          value={adminCodeInput}
+                          onChange={(e) =>
+                            setAdminCodeInput(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''))
+                          }
+                          placeholder="ADMIN01"
+                          className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm font-mono uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/25 focus:border-[#0F294A]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          Admin ism-familiyasi
+                        </label>
+                        <input
+                          type="text"
+                          value={adminNameInput}
+                          onChange={(e) => setAdminNameInput(e.target.value)}
+                          placeholder="Bosh Admin"
+                          className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/25 focus:border-[#0F294A]"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Joriy parol (tasdiqlash uchun majburiy)
+                      </label>
+                      <div className="relative">
+                        <input
+                          type={showAdminCurrentPass ? 'text' : 'password'}
+                          autoComplete="current-password"
+                          value={adminCurrentPassword}
+                          onChange={(e) => setAdminCurrentPassword(e.target.value)}
+                          placeholder="Hozirgi admin parolingiz"
+                          className="w-full min-h-[42px] pl-3 pr-10 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/25 focus:border-[#0F294A]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowAdminCurrentPass((p) => !p)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700"
+                          aria-label="Parolni ko‘rsatish"
+                        >
+                          {showAdminCurrentPass ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          Yangi parol (ixtiyoriy, kamida 6 belgi)
+                        </label>
+                        <div className="relative">
+                          <input
+                            type={showAdminNewPass ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            value={adminNewPassword}
+                            onChange={(e) => setAdminNewPassword(e.target.value)}
+                            placeholder="O‘zgartirmasangiz bo‘sh qoldiring"
+                            className="w-full min-h-[42px] pl-3 pr-10 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/25 focus:border-[#0F294A]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowAdminNewPass((p) => !p)}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700"
+                            aria-label="Parolni ko‘rsatish"
+                          >
+                            {showAdminNewPass ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          Yangi parolni tasdiqlang
+                        </label>
+                        <input
+                          type={showAdminNewPass ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          value={adminConfirmPassword}
+                          onChange={(e) => setAdminConfirmPassword(e.target.value)}
+                          placeholder="Yangi parolni qayta tering"
+                          className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/25 focus:border-[#0F294A]"
+                        />
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={savingAdminCreds}
+                      className="w-full min-h-[42px] rounded-xl bg-[#0F294A] text-white text-xs sm:text-sm font-semibold hover:bg-[#173B6B] disabled:opacity-60 transition-colors flex items-center justify-center gap-2"
+                    >
+                      {savingAdminCreds && <Loader2 className="w-4 h-4 animate-spin" />}
+                      <span>Admin login va parolini saqlash</span>
+                    </button>
+                  </form>
+                )}
+              </div>
 
           {issuedCreds && (
             <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 space-y-2">
@@ -707,11 +993,16 @@ export function AdminUsersModal({
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() => {
-                                  setResetUserId(resetUserId === u.id ? null : u.id);
-                                  setResetPasswordVal(generateStrongPassword(8));
+                                  if (resetUserId === u.id) {
+                                    setResetUserId(null);
+                                  } else {
+                                    setResetUserId(u.id);
+                                    setResetCodeVal(u.code);
+                                    setResetPasswordVal('');
+                                  }
                                 }}
                                 className="p-2 rounded-lg text-slate-500 hover:text-[#0F294A] hover:bg-[#0F294A]/10 transition-colors"
-                              title="Parolni yangilash"
+                              title="Login yoki parolni yangilash"
                             >
                               <KeyRound className="w-4 h-4" />
                             </button>
@@ -769,18 +1060,35 @@ export function AdminUsersModal({
                         <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
                           <input
                             type="text"
+                            value={resetCodeVal}
+                            onChange={(e) =>
+                              setResetCodeVal(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''))
+                            }
+                            placeholder="Login kodi"
+                            className="w-32 min-h-[38px] px-3 rounded-lg border border-slate-300 text-xs font-mono uppercase"
+                          />
+                          <input
+                            type="text"
                             value={resetPasswordVal}
                             onChange={(e) => setResetPasswordVal(e.target.value)}
-                            placeholder="Yangi parol (kamida 6 belgi)"
+                            placeholder="Yangi parol (ixtiyoriy, >=6 belgi)"
                             className="flex-1 min-w-[160px] min-h-[38px] px-3 rounded-lg border border-slate-300 text-xs font-mono"
                           />
+                          <button
+                            type="button"
+                            onClick={() => setResetPasswordVal(generateStrongPassword(8))}
+                            className="min-h-[38px] px-2.5 rounded-lg border border-slate-200 text-xs text-slate-600 hover:bg-slate-50"
+                            title="Tasodifiy parol yaratish"
+                          >
+                            Avto
+                          </button>
                           <button
                             type="button"
                             disabled={isBusy}
                             onClick={() => handleSaveResetPassword(u)}
                             className="min-h-[38px] px-3 rounded-lg bg-[#0F294A] text-white text-xs font-semibold hover:bg-[#173B6B]"
                           >
-                            Parolni saqlash
+                            Saqlash
                           </button>
                           <button
                             type="button"

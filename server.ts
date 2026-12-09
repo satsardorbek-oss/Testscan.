@@ -144,7 +144,7 @@ interface DatabaseState {
 const RUNTIME_SESSION_SECRET =
   (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
 const ENV_ADMIN_PASSCODE = (process.env.ADMIN_PASSCODE || '').trim();
-const ENV_ADMIN_CODE = normalizeUserCode(process.env.ADMIN_CODE || 'ADMIN') || 'ADMIN';
+const ENV_ADMIN_CODE = normalizeUserCode(process.env.ADMIN_CODE || 'ADMIN01') || 'ADMIN01';
 const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_COOKIE_NAME = 'testscan_session';
 const GUEST_TRIAL_COOKIE_NAME = 'testscan_guest_trial';
@@ -1436,7 +1436,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const code = normalizeUserCode(req.body?.code || 'ADMIN');
+    const code = normalizeUserCode(req.body?.code || 'ADMIN01');
     const fullName = typeof req.body?.full_name === 'string' ? req.body.full_name.trim().slice(0, 80) : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
@@ -1643,7 +1643,11 @@ async function startServer(): Promise<void> {
         return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
       })
       .map(toPublicUser);
-    res.json({ users });
+    res.json({
+      users,
+      envPasscodeConfigured: Boolean(ENV_ADMIN_PASSCODE),
+      hasDatabase: Boolean(pgPool),
+    });
   });
 
   app.post('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
@@ -1701,6 +1705,22 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    if (typeof req.body?.code === 'string' && req.body.code.trim().length > 0) {
+      const nextCode = normalizeUserCode(req.body.code);
+      if (nextCode.length < 2 || nextCode.length > 24) {
+        res.status(400).json({ error: 'Kirish kodi 2–24 ta harf yoki raqamdan iborat bo‘lishi kerak.' });
+        return;
+      }
+      const conflictWithEnv =
+        target.role !== 'admin' && Boolean(ENV_ADMIN_PASSCODE) && nextCode === ENV_ADMIN_CODE;
+      const conflictWithUser = db.users.some((u) => u.id !== target.id && u.code === nextCode);
+      if (conflictWithEnv || conflictWithUser) {
+        res.status(409).json({ error: `"${nextCode}" kodi allaqachon band. Boshqa kod tanlang.` });
+        return;
+      }
+      target.code = nextCode;
+    }
+
     if (typeof req.body?.full_name === 'string' && req.body.full_name.trim().length >= 2) {
       target.full_name = req.body.full_name.trim().slice(0, 80);
     }
@@ -1733,6 +1753,106 @@ async function startServer(): Promise<void> {
 
     writeDb(db);
     res.json({ user: toPublicUser(target) });
+  });
+
+  app.patch('/api/admin/credentials', requireAuth, requireAdmin, (req, res) => {
+    const authUser = (req as express.Request & { authUser: PublicUser }).authUser;
+    const currentPassword =
+      typeof req.body?.current_password === 'string' ? req.body.current_password : '';
+    const newCode = normalizeUserCode(req.body?.new_code);
+    const newPassword =
+      typeof req.body?.new_password === 'string' ? req.body.new_password : '';
+    const rawFullName =
+      typeof req.body?.full_name === 'string' ? req.body.full_name.trim().slice(0, 80) : '';
+
+    if (!currentPassword || currentPassword.length > 128) {
+      res.status(400).json({ error: 'Tasdiqlash uchun joriy parolni kiriting.' });
+      return;
+    }
+    if (newCode.length < 2 || newCode.length > 24) {
+      res.status(400).json({ error: 'Admin login kodi 2–24 ta harf yoki raqamdan iborat bo‘lishi kerak.' });
+      return;
+    }
+    if (newPassword.length > 0 && (newPassword.length < 6 || newPassword.length > 128)) {
+      res.status(400).json({ error: 'Yangi parol 6–128 ta belgidan iborat bo‘lishi kerak.' });
+      return;
+    }
+
+    const db = readDb();
+    let targetAdmin =
+      authUser.id === 'env-admin'
+        ? db.users.find((u) => u.role === 'admin')
+        : db.users.find((u) => u.id === authUser.id && u.role === 'admin');
+
+    let currentValid = false;
+    if (authUser.id === 'env-admin') {
+      if (ENV_ADMIN_PASSCODE && timingSafeStringMatch(currentPassword, ENV_ADMIN_PASSCODE)) {
+        currentValid = true;
+      } else if (targetAdmin && verifyPassword(currentPassword, targetAdmin.password_hash)) {
+        currentValid = true;
+      }
+    } else if (targetAdmin && verifyPassword(currentPassword, targetAdmin.password_hash)) {
+      currentValid = true;
+    }
+
+    if (!currentValid) {
+      res.status(401).json({ error: 'Joriy parol noto‘g‘ri.' });
+      return;
+    }
+
+    const excludeId = targetAdmin?.id ?? '';
+    if (db.users.some((u) => u.id !== excludeId && u.code === newCode)) {
+      res.status(409).json({ error: `"${newCode}" kodi boshqa foydalanuvchi tomonidan band.` });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    if (!targetAdmin) {
+      targetAdmin = {
+        id: crypto.randomUUID(),
+        code: newCode,
+        full_name: rawFullName.length >= 2 ? rawFullName : authUser.full_name || 'Bosh Admin',
+        role: 'admin',
+        password_hash: hashPassword(newPassword || currentPassword),
+        active: true,
+        branding_enabled: true,
+        token_version: 1,
+        created_at: now,
+        last_login_at: now,
+      };
+      db.users.push(targetAdmin);
+      if (db.user_settings['env-admin'] && !db.user_settings[targetAdmin.id]) {
+        db.user_settings[targetAdmin.id] = db.user_settings['env-admin'];
+      }
+    } else {
+      targetAdmin.code = newCode;
+      if (rawFullName.length >= 2) {
+        targetAdmin.full_name = rawFullName;
+      }
+      if (newPassword.length > 0) {
+        targetAdmin.password_hash = hashPassword(newPassword);
+      } else if (authUser.id === 'env-admin' && !verifyPassword(currentPassword, targetAdmin.password_hash)) {
+        targetAdmin.password_hash = hashPassword(currentPassword);
+      }
+      targetAdmin.token_version += 1;
+      targetAdmin.last_login_at = now;
+    }
+
+    db.sessions = db.sessions.filter((s) => s.uid !== targetAdmin.id);
+
+    const token = issueUserSession(req, res, db, {
+      uid: targetAdmin.id,
+      role: 'admin',
+      tv: targetAdmin.token_version,
+      exp: Date.now() + TOKEN_TTL_MS,
+    });
+
+    res.json({
+      token,
+      user: toPublicUser(targetAdmin),
+      envPasscodeConfigured: Boolean(ENV_ADMIN_PASSCODE),
+      hasDatabase: Boolean(pgPool),
+    });
   });
 
   app.delete('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {

@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Lock,
   KeyRound,
@@ -39,8 +39,8 @@ export function LoginView({
   onClose,
   onAuthenticated,
 }: LoginViewProps) {
-  const [code, setCode] = useState(needsAdminSetup ? 'ADMIN' : '');
-  const [fullName, setFullName] = useState('');
+  const [code, setCode] = useState(needsAdminSetup ? 'ADMIN01' : '');
+  const [fullName, setFullName] = useState(needsAdminSetup ? 'Bosh Admin' : '');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [promoCode, setPromoCode] = useState('');
@@ -49,6 +49,13 @@ export function LoginView({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const promoInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (needsAdminSetup) {
+      setCode((prev) => (prev.trim() ? prev : 'ADMIN01'));
+      setFullName((prev) => (prev.trim() ? prev : 'Bosh Admin'));
+    }
+  }, [needsAdminSetup]);
 
   const telegramUrl = telegramHandleToUrl(telegramContact);
   const showPromoSection = !needsAdminSetup;
@@ -208,7 +215,7 @@ export function LoginView({
             autoCapitalize="characters"
             value={code}
             onChange={(e) => setCode(e.target.value.toUpperCase().replace(/\s+/g, ''))}
-            placeholder="Masalan: USTOZ01 yoki ADMIN"
+            placeholder="Masalan: USTOZ01 yoki ADMIN01"
             className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl border border-slate-300 text-sm font-mono uppercase text-slate-900 placeholder:normal-case placeholder:font-sans placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
           />
         </div>

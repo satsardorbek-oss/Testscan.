@@ -15,7 +15,7 @@ services:
       - key: DATABASE_URL
         sync: false
       - key: ADMIN_CODE
-        sync: false
+        value: ADMIN01
       - key: ADMIN_PASSCODE
         sync: false
 

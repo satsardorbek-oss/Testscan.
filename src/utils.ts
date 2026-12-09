@@ -1,6 +1,6 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import * as XLSX from 'xlsx';
+import writeXlsxFile, { type Row as ExcelRow } from 'write-excel-file/browser';
 import {
   AlignmentType,
   BorderStyle,
@@ -771,11 +771,36 @@ export function exportTestResultsPdf(
   doc.save(`${safeFileSlug(test.title)}_natijalar.pdf`);
 }
 
-export function exportTestResultsExcel(
+function sanitizeExcelText(val: string): string {
+  return /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
+}
+
+function toWriteExcelRows(rows: Array<Array<string | number>>, headerRowIdx: number): ExcelRow[] {
+  return rows.map((row, rIdx) => {
+    const isHeader = rIdx === headerRowIdx;
+    return row.map((cell) => {
+      if (typeof cell === 'number' && Number.isFinite(cell)) {
+        return {
+          type: Number,
+          value: cell,
+          fontWeight: isHeader ? ('bold' as const) : undefined,
+        };
+      }
+      const text = sanitizeExcelText(String(cell ?? ''));
+      return {
+        type: String,
+        value: text,
+        fontWeight: isHeader ? ('bold' as const) : undefined,
+      };
+    });
+  });
+}
+
+export async function exportTestResultsExcel(
   test: TestItem,
   results: StudentResult[],
   raschAnalysis?: RaschAnalysis | null
-): void {
+): Promise<void> {
   const isMilliy = isMilliy45Test(test.number_of_questions, test.test_format ?? test.answer_key.length);
   const totalItems = getTotalScorableItems(test.number_of_questions, isMilliy);
   const customPts = hasCustomQuestionPoints(test.answer_key, test.question_points);
@@ -865,28 +890,37 @@ export function exportTestResultsExcel(
     ]);
   }
 
-  const wb = XLSX.utils.book_new();
-  const wsResults = XLSX.utils.aoa_to_sheet(summaryRows);
-  wsResults['!cols'] = [
-    { wch: 5 },
-    { wch: 12 },
-    { wch: 18 },
-    { wch: 16 },
-    { wch: 13 },
-    { wch: 13 },
-    ...(customPts ? [{ wch: 12 }, { wch: 13 }] : []),
-    { wch: 11 },
-    { wch: 14 },
-    { wch: 10 },
-    { wch: 16 },
-    { wch: 9 },
-    { wch: 16 },
-    { wch: 14 },
-    { wch: 12 },
-    { wch: 12 },
-    { wch: 12 },
+  const resultColWidths = [
+    { width: 5 },
+    { width: 12 },
+    { width: 18 },
+    { width: 16 },
+    { width: 13 },
+    { width: 13 },
+    ...(customPts ? [{ width: 12 }, { width: 13 }] : []),
+    { width: 11 },
+    { width: 14 },
+    { width: 10 },
+    { width: 16 },
+    { width: 9 },
+    { width: 16 },
+    { width: 14 },
+    { width: 12 },
+    { width: 12 },
+    { width: 12 },
   ];
-  XLSX.utils.book_append_sheet(wb, wsResults, 'Natijalar');
+
+  const sheets: Array<{
+    sheet: string;
+    data: ExcelRow[];
+    columns?: Array<{ width?: number }>;
+  }> = [
+    {
+      sheet: 'Natijalar',
+      data: toWriteExcelRows(summaryRows, 6),
+      columns: resultColWidths,
+    },
+  ];
 
   if (raschAnalysis && raschAnalysis.items.length > 0) {
     const itemRows: Array<Array<string | number>> = [
@@ -908,11 +942,14 @@ export function exportTestResultsExcel(
               : 'Baholangan',
       ]),
     ];
-    const wsRasch = XLSX.utils.aoa_to_sheet(itemRows);
-    XLSX.utils.book_append_sheet(wb, wsRasch, 'Rasch tahlili');
+    sheets.push({
+      sheet: 'Rasch tahlili',
+      data: toWriteExcelRows(itemRows, 0),
+    });
   }
 
-  XLSX.writeFile(wb, `${safeFileSlug(test.title)}_natijalar.xlsx`);
+  const blob = await writeXlsxFile(sheets).toBlob();
+  triggerBlobDownload(blob, `${safeFileSlug(test.title)}_natijalar.xlsx`);
 }
 
 function getWordGradeHex(daraja: CertificateGrade): string {

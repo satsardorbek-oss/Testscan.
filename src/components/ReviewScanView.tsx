@@ -247,7 +247,11 @@ export function ReviewScanView({
       ) : (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 flex items-center gap-2.5 text-sm text-emerald-900">
           <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-          <span>Barcha javoblar va ustoz belgilari aniq o‘qildi. Tasdiqlashdan oldin tekshirib chiqing.</span>
+          <span>
+            {extraction.omr_mode === 'ai'
+              ? 'AI orqali o‘qildi — barcha javoblar aniqlandi. Saqlashdan oldin tekshirib chiqing.'
+              : 'Barcha javoblar va ustoz belgilari aniq o‘qildi. Tasdiqlashdan oldin tekshirib chiqing.'}
+          </span>
         </div>
       )}
 

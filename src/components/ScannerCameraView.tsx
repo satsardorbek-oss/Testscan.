@@ -205,7 +205,7 @@ export function ScannerCameraView({
   );
 
   const performInstantCapture = useCallback(
-    async (fallbackCorners?: DetectedCorners, preCapturedCanvas?: HTMLCanvasElement) => {
+    async (preCapturedCanvas?: HTMLCanvasElement, exactCornersFromSameCanvas?: DetectedCorners) => {
       const video = videoRef.current;
       if ((!video && !preCapturedCanvas) || capturingLockRef.current) return;
       capturingLockRef.current = true;
@@ -224,9 +224,19 @@ export function ScannerCameraView({
           fCtx.drawImage(video, 0, 0, fullCanvas.width, fullCanvas.height);
         }
 
+        // Never reuse stale corners from an older video frame; always lock on THIS exact canvas
         const lockedCorners =
-          detectSheetCorners(fullCanvas, tpl.aspectRatio) ?? fallbackCorners;
+          exactCornersFromSameCanvas ??
+          detectSheetCorners(fullCanvas, tpl.aspectRatio, { highAccuracy: true });
         if (!lockedCorners) {
+          if (!preCapturedCanvas) {
+            // Auto-scan motion shifted the sheet mid-capture; quietly re-lock next frame
+            capturingLockRef.current = false;
+            prevCornersRef.current = null;
+            consecutiveLockFramesRef.current = 0;
+            setLockProgress(0);
+            return;
+          }
           throw new Error('4 burchak kvadrat aniq ko‘rinmadi.');
         }
 
@@ -382,7 +392,11 @@ export function ScannerCameraView({
           drawGuideOverlay(detected, true);
 
           if (autoScanEnabled && consecutiveLockFramesRef.current >= 2) {
-            performInstantCapture(detected);
+            performInstantCapture().then(() => {
+              if (active && !capturingLockRef.current) {
+                timerId = window.setTimeout(tick, 95);
+              }
+            });
             return;
           }
         } else {
@@ -425,9 +439,9 @@ export function ScannerCameraView({
       if (!sCtx) throw new Error('Kamera kadrini olib bo‘lmadi.');
       sCtx.drawImage(video, 0, 0, snapCanvas.width, snapCanvas.height);
 
-      const detected = detectSheetCorners(snapCanvas, tpl.aspectRatio);
+      const detected = detectSheetCorners(snapCanvas, tpl.aspectRatio, { highAccuracy: true });
       if (detected) {
-        await performInstantCapture(detected, snapCanvas);
+        await performInstantCapture(snapCanvas, detected);
         return;
       }
 
@@ -453,7 +467,7 @@ export function ScannerCameraView({
       // If single photo uploaded, first attempt instant (<80ms) local OMR via 4 corners
       if (files.length === 1) {
         const img = await loadImageElement(files[0]);
-        const detected = detectSheetCorners(img, tpl.aspectRatio);
+        const detected = detectSheetCorners(img, tpl.aspectRatio, { highAccuracy: true });
         if (detected) {
           if (soundEnabled) {
             playScanSuccessTone();

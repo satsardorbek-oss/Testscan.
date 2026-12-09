@@ -8,6 +8,7 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import { Pool } from 'pg';
 import { computeRaschJMLE } from './src/rasch.ts';
+import { getOmrTemplate } from './src/omrTemplate.ts';
 import {
   calculateWeightedScore,
   getNormalizedQuestionPoints,
@@ -40,15 +41,69 @@ const IMAGES_DIR = path.resolve(DATA_DIR, 'images');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
 const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
-const pgPool = DATABASE_URL
-  ? new Pool({
-      connectionString: DATABASE_URL,
-      ssl:
-        DATABASE_URL.includes('localhost') || DATABASE_URL.includes('127.0.0.1')
-          ? false
-          : { rejectUnauthorized: false },
-    })
-  : null;
+const INVALID_PG_HOSTS = new Set([
+  'base',
+  'host',
+  'hostname',
+  'db',
+  'database',
+  'postgres',
+  'postgresql',
+  'example',
+  'example.com',
+]);
+
+function createValidatedPgPool(rawUrl: string): Pool | null {
+  if (!rawUrl) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    console.warn('Invalid DATABASE_URL format; using local disk storage.');
+    return null;
+  }
+  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+    console.warn('Unsupported DATABASE_URL protocol; using local disk storage.');
+    return null;
+  }
+  const hostname = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const isLocalHost =
+    hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+  const isRenderInternalHost = hostname.startsWith('dpg-');
+  const isResolvableHost =
+    hostname.length > 0 &&
+    !INVALID_PG_HOSTS.has(hostname) &&
+    (isLocalHost || isRenderInternalHost || hostname.includes('.'));
+
+  if (!isResolvableHost) {
+    console.warn(
+      `Skipping unresolvable PostgreSQL host "${hostname || 'empty'}"; using local disk storage.`
+    );
+    return null;
+  }
+
+  const pool = new Pool({
+    connectionString: rawUrl,
+    connectionTimeoutMillis: 4000,
+    ssl: isLocalHost ? false : { rejectUnauthorized: false },
+  });
+  pool.on('error', (err) => {
+    console.warn('PostgreSQL pool warning:', err instanceof Error ? err.message : String(err));
+  });
+  return pool;
+}
+
+let pgPool: Pool | null = createValidatedPgPool(DATABASE_URL);
+
+function disablePgPool(reason: unknown): void {
+  const failedPool = pgPool;
+  pgPool = null;
+  if (failedPool) {
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    console.warn(`PostgreSQL unavailable (${msg}); continuing with local disk storage.`);
+    void failedPool.end().catch(() => {});
+  }
+}
 
 interface StoredUser {
   id: string;
@@ -171,6 +226,41 @@ function sanitizeCenterLogoDataUrl(raw: unknown): { valid: boolean; value: strin
     return { valid: false, value: null };
   }
   return { valid: true, value: trimmed };
+}
+
+const SAFE_IMAGE_FILENAME_RE = /^(?:id-)?[0-9a-f-]{8,64}\.(?:jpg|jpeg|png|webp)$/i;
+
+function parseSafeImageDataUrl(
+  raw: string,
+  maxLengthChars: number,
+  fallbackMime: 'image/jpeg' | 'image/png' = 'image/jpeg'
+): { mimeType: string; ext: 'png' | 'jpg' | 'webp'; base64: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > maxLengthChars) return null;
+  const dataMatch = trimmed.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (dataMatch) {
+    const sub = dataMatch[1].toLowerCase();
+    const mimeType = sub === 'jpg' ? 'image/jpeg' : `image/${sub}`;
+    const ext: 'png' | 'jpg' | 'webp' = sub === 'png' ? 'png' : sub === 'webp' ? 'webp' : 'jpg';
+    const base64 = dataMatch[2].replace(/\s+/g, '');
+    return { mimeType, ext, base64 };
+  }
+  if (/^[A-Za-z0-9+/=\s]+$/.test(trimmed)) {
+    const base64 = trimmed.replace(/\s+/g, '');
+    const ext = fallbackMime === 'image/png' ? 'png' : 'jpg';
+    return { mimeType: fallbackMime, ext, base64 };
+  }
+  return null;
+}
+
+function normalizeSafeOwnedImagePath(rawUrl: unknown, ownedImagePaths: Set<string>): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith('/api/images/')) return null;
+  const filename = path.basename(trimmed);
+  if (!SAFE_IMAGE_FILENAME_RE.test(filename)) return null;
+  const canonical = `/api/images/${filename}`;
+  return ownedImagePaths.has(canonical) ? canonical : null;
 }
 
 function addCalendarDuration(baseDate: Date, duration: PromoDuration): Date {
@@ -465,22 +555,23 @@ function isValidCsrfForCookieMutation(req: express.Request): boolean {
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     return true;
   }
-  const xrw = req.headers['x-requested-with'];
-  if (typeof xrw === 'string' && xrw.toLowerCase() === 'xmlhttprequest') {
-    return true;
-  }
   const origin = req.headers.origin;
   const hostHeader = req.headers['x-forwarded-host'] || req.headers.host;
-  if (typeof origin === 'string' && typeof hostHeader === 'string' && hostHeader) {
+  if (typeof origin === 'string') {
+    if (typeof hostHeader !== 'string' || !hostHeader) return false;
     try {
       const originHost = new URL(origin).host.toLowerCase();
       const expectedHost = hostHeader.split(',')[0].trim().toLowerCase();
-      return originHost === expectedHost;
+      if (originHost !== expectedHost) return false;
     } catch {
       return false;
     }
   }
-  return false;
+  const xrw = req.headers['x-requested-with'];
+  if (typeof xrw === 'string' && xrw.toLowerCase() === 'xmlhttprequest') {
+    return true;
+  }
+  return typeof origin === 'string';
 }
 
 function resolveAuthContext(
@@ -592,7 +683,7 @@ function checkPromoRateLimit(key: string): boolean {
   return true;
 }
 
-// Simple in-memory rate limit for guest AI OCR calls
+// Simple in-memory rate limit for guest AI OCR calls + daily IP trial ledger
 const guestAiAttempts = new Map<string, { count: number; resetAt: number }>();
 function checkGuestAiRateLimit(ip: string): boolean {
   const now = Date.now();
@@ -604,6 +695,34 @@ function checkGuestAiRateLimit(ip: string): boolean {
   if (entry.count >= 60) return false;
   entry.count += 1;
   return true;
+}
+
+const guestIpDailyTrials = new Map<string, { used: number; aiCalls: number; resetAt: number }>();
+function getGuestIpTrialUsage(ip: string): { used: number; aiCalls: number } {
+  const now = Date.now();
+  const entry = guestIpDailyTrials.get(ip);
+  if (!entry || now > entry.resetAt) {
+    const fresh = { used: 0, aiCalls: 0, resetAt: now + 24 * 60 * 60 * 1000 };
+    guestIpDailyTrials.set(ip, fresh);
+    return { used: 0, aiCalls: 0 };
+  }
+  return { used: entry.used, aiCalls: entry.aiCalls };
+}
+function recordGuestIpTrialUsage(ip: string, deltaUsed: number, deltaAi: number): { used: number; aiCalls: number } {
+  const now = Date.now();
+  const entry = guestIpDailyTrials.get(ip);
+  if (!entry || now > entry.resetAt) {
+    const fresh = {
+      used: Math.min(GUEST_TRIAL_MAX_SCANS, Math.max(0, deltaUsed)),
+      aiCalls: Math.max(0, deltaAi),
+      resetAt: now + 24 * 60 * 60 * 1000,
+    };
+    guestIpDailyTrials.set(ip, fresh);
+    return { used: fresh.used, aiCalls: fresh.aiCalls };
+  }
+  entry.used = Math.min(GUEST_TRIAL_MAX_SCANS, entry.used + Math.max(0, deltaUsed));
+  entry.aiCalls += Math.max(0, deltaAi);
+  return { used: entry.used, aiCalls: entry.aiCalls };
 }
 
 function emptyDatabaseState(): DatabaseState {
@@ -712,7 +831,7 @@ async function initStorage(): Promise<void> {
       console.log('Initialized PostgreSQL state from local storage.');
     }
   } catch (err) {
-    console.error('PostgreSQL init error, falling back to local disk storage:', err);
+    disablePgPool(err);
     cachedDbState = diskState;
   }
 }
@@ -731,10 +850,12 @@ function writeDb(state: DatabaseState): void {
   const serialized = JSON.stringify(normalized, null, 2);
   fs.writeFileSync(DB_FILE, serialized, 'utf-8');
 
-  if (pgPool) {
+  const activePool = pgPool;
+  if (activePool) {
     pgWriteChain = pgWriteChain
       .then(async () => {
-        await pgPool.query(
+        if (pgPool !== activePool) return;
+        await activePool.query(
           `INSERT INTO testscan_state (id, payload, updated_at)
            VALUES ('main', $1::jsonb, NOW())
            ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
@@ -742,7 +863,7 @@ function writeDb(state: DatabaseState): void {
         );
       })
       .catch((err) => {
-        console.error('PostgreSQL writeDb error:', err);
+        console.warn('PostgreSQL writeDb warning:', err instanceof Error ? err.message : String(err));
       });
   }
 }
@@ -753,8 +874,9 @@ function persistImageFile(filename: string, buffer: Buffer, mimeType: string): v
   if (!targetPath.startsWith(IMAGES_DIR + path.sep)) return;
   fs.writeFileSync(targetPath, buffer);
 
-  if (pgPool) {
-    pgPool
+  const activePool = pgPool;
+  if (activePool) {
+    activePool
       .query(
         `INSERT INTO testscan_images (filename, mime_type, data, created_at)
          VALUES ($1, $2, $3, NOW())
@@ -762,7 +884,7 @@ function persistImageFile(filename: string, buffer: Buffer, mimeType: string): v
         [filename, mimeType || 'image/jpeg', buffer]
       )
       .catch((err) => {
-        console.error('PostgreSQL image save error:', err);
+        console.warn('PostgreSQL image save warning:', err instanceof Error ? err.message : String(err));
       });
   }
 }
@@ -776,11 +898,12 @@ function deleteImageFile(filename: string): void {
       // ignore cleanup failure
     }
   }
-  if (pgPool) {
-    pgPool
+  const activePool = pgPool;
+  if (activePool) {
+    activePool
       .query(`DELETE FROM testscan_images WHERE filename = $1`, [filename])
       .catch((err) => {
-        console.error('PostgreSQL image delete error:', err);
+        console.warn('PostgreSQL image delete warning:', err instanceof Error ? err.message : String(err));
       });
   }
 }
@@ -912,18 +1035,39 @@ interface ImageInputPart {
   base64: string;
 }
 
+function describeTemplateColumnLayout(questionCount: number): string {
+  const validCounts: QuestionCount[] = [10, 15, 20, 25, 30, 45, 50, 100, 150];
+  const matched = validCounts.includes(questionCount as QuestionCount)
+    ? (questionCount as QuestionCount)
+    : 30;
+  const tpl = getOmrTemplate(matched, false);
+  const cols = tpl.mcColumnBoxes
+    .map((box, idx) => {
+      const firstQ = box.rows[0]?.qNum;
+      const lastQ = box.rows[box.rows.length - 1]?.qNum;
+      return firstQ && lastQ ? `Column ${idx + 1}: Q${firstQ}-Q${lastQ} top-to-bottom` : null;
+    })
+    .filter(Boolean);
+  return cols.join('; ');
+}
+
 async function scanStandardSheetWithRetry(
   images: ImageInputPart[],
   numberOfQuestions: number
 ): Promise<ScanExtractionResult> {
   const ai = getGeminiClient();
+  const columnLayout = describeTemplateColumnLayout(numberOfQuestions);
 
   const promptText =
-    `This is a filled 4-option (A, B, C, D) multiple-choice answer sheet. Read the student's written Familiya (last name), Ism (first name), and student_id (from the ID grid/bubbles), plus the marked bubble for each question. ` +
-    `If a question has no mark or multiple marks, return null and add it to uncertain_questions. ` +
-    `There are exactly ${numberOfQuestions} questions numbered 1 to ${numberOfQuestions}. ` +
-    `Return an answers array of length ${numberOfQuestions} where index 0 is question 1 and each item is "A", "B", "C", "D", or null. ` +
-    `In uncertain_questions, list 1-based question numbers that are blank, have multiple marks, or are smudged/unclear.`;
+    `You are an ultra-accurate Optical Mark Recognition (OMR) grader reading a filled 4-option (A, B, C, D) answer sheet. ` +
+    `Read handwritten Familiya (last name), Ism (first name), and student_id (digits from ID bubbles or handwritten box). ` +
+    `IMPORTANT SHEET GEOMETRY & ORIENTATION: The image may be rotated or photographed upside-down; locate the printed question numbers ("1.", "2.", ...) to orient yourself first. ` +
+    `Standard TestScan layout arranges questions top-to-bottom in vertical columns: ${columnLayout}. Always follow each vertical column sequentially from Q1 to Q${numberOfQuestions} — NEVER read horizontally across columns! ` +
+    `CRITICAL MARKING RULE: Every unfilled bubble ALREADY has the faint printed letter ("A", "B", "C", or "D") inside its empty circle. Do NOT mistake an unshaded empty circle containing a printed letter for a marked answer! ` +
+    `Count a bubble as marked ONLY if a student physically filled, darkened, crossed, or shaded inside the circle with pen or pencil. ` +
+    `NEVER shift question numbers when skipping blank rows — align each answer strictly to its printed question number 1..${numberOfQuestions}. ` +
+    `Return an answers array of exact length ${numberOfQuestions} (index 0 = question 1, index ${numberOfQuestions - 1} = question ${numberOfQuestions}), with "A", "B", "C", "D", or null if blank or multiple bubbles are marked. ` +
+    `In uncertain_questions, list all 1-based question numbers that are blank, double-marked, smudged, or ambiguous.`;
 
   const imageParts = images.map((img) => ({
     inlineData: {
@@ -943,7 +1087,7 @@ async function scanStandardSheetWithRetry(
           parts: [...imageParts, { text: promptText }],
         },
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -1053,14 +1197,14 @@ async function scanMilliy45SheetWithRetry(
   const ai = getGeminiClient();
 
   const promptText =
-    `This is a filled 45-question Milliy Sertifikat answer sheet (on one compact A4 page, or across 1 to 2 pages). ` +
-    `Read the handwritten Familiya (last name) into familiya, the handwritten Ism (first name) into ism, combined full name into student_name, and ID raqam (digits + optional letter) into student_id. ` +
-    `Part 1 (mc_answers, length 35): For questions 1-32, read the marked bubble (A, B, C, or D). For questions 33-35, read the marked bubble (A, B, C, D, E, or F). If no mark or multiple marks, return null. ` +
-    `Part 2 (open_grades, length 20): Questions 36 to 45 (arranged in two columns 36-40 and 41-45) each have two handwritten student answer boxes labeled a) and b), and next to them a teacher grading column ("Ustoz (✓ / ✗)") with two pairs of fillable bubbles: one pair for a: ✓ / ✗ and one pair for b: ✓ / ✗. ` +
-    `Do NOT grade the student handwriting yourself — read ONLY the teacher-filled bubbles (✓ vs ✗) for 36a, 36b, 37a, 37b, ..., 45a, 45b (in exact order, 20 entries). ` +
-    `Teachers only need to fill ✓ for correct answers and usually leave wrong answers completely blank (or optionally fill ✗). ` +
-    `For each sub-part, return "1" if the ✓ (correct/left) bubble is filled, "0" if the ✗ (wrong/right) bubble is filled OR if neither bubble is filled (blank means wrong), and return null ONLY if BOTH ✓ and ✗ are filled or smudged/ambiguous. ` +
-    `In uncertain_labels, list any 1–35 MC questions that are blank/multi-marked/unclear, and ONLY list 36a..45b labels if BOTH ✓ and ✗ are filled or smudged (do NOT list blank 36a..45b items as uncertain).`;
+    `You are an ultra-accurate OMR grader reading a filled 45-question Milliy Sertifikat answer sheet (compact A4 page or 1–2 pages; may be rotated — orient yourself via the printed question numbers first). ` +
+    `Read the handwritten Familiya (last name) into familiya, Ism (first name) into ism, combined full name into student_name, and ID raqam into student_id. ` +
+    `IMPORTANT MARKING RULE: Every blank bubble already contains a faint printed letter (A–D / A–F) or ✓ / ✗ symbol inside the circle. NEVER treat an empty circle with a printed glyph as filled! Read ONLY physically shaded/darkened/pen-marked bubbles, strictly matching each printed question number without ever shifting indices. ` +
+    `Part 1 (mc_answers, length 35): Arranged vertically top-to-bottom across 3 columns (Col 1: 1–12, Col 2: 13–24, Col 3: 25–32 plus 6-option 33–35). For questions 1-32 read A, B, C, or D; for 33-35 read A, B, C, D, E, or F; return null if blank or multiple marks. ` +
+    `Part 2 (open_grades, length 20): Questions 36 to 45 (arranged in two vertical columns 36-40 left and 41-45 right) each have a) and b) student boxes plus a teacher column ("Ustoz (✓ / ✗)") with pairs of bubbles for a: ✓ / ✗ and b: ✓ / ✗. ` +
+    `Do NOT grade the student's handwriting — read ONLY whether the teacher physically filled ✓ vs ✗ for 36a, 36b, 37a, 37b, ..., 45a, 45b (in exact order, 20 entries). ` +
+    `Return "1" ONLY if the ✓ bubble is physically darkened/marked, "0" if the ✗ bubble is marked OR if BOTH bubbles are blank/unmarked, and return null ONLY if BOTH ✓ and ✗ are darkened/smudged. ` +
+    `In uncertain_labels, list blank/multi-marked 1–35 MC numbers and ONLY list 36a..45b if both ✓ and ✗ are darkened/ambiguous.`;
 
   const imageParts = images.map((img) => ({
     inlineData: {
@@ -1080,7 +1224,7 @@ async function scanMilliy45SheetWithRetry(
           parts: [...imageParts, { text: promptText }],
         },
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -1209,6 +1353,17 @@ async function startServer(): Promise<void> {
 
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'geolocation=(), microphone=()');
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
+    }
+    next();
+  });
   app.use(express.json({ limit: '45mb' }));
 
   const requireAuth: express.RequestHandler = (req, res, next) => {
@@ -1282,7 +1437,7 @@ async function startServer(): Promise<void> {
     }
 
     const code = normalizeUserCode(req.body?.code || 'ADMIN');
-    const fullName = typeof req.body?.full_name === 'string' ? req.body.full_name.trim() : '';
+    const fullName = typeof req.body?.full_name === 'string' ? req.body.full_name.trim().slice(0, 80) : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
     if (code.length < 2 || code.length > 24) {
@@ -1293,8 +1448,8 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Admin ism-familiyasini kiriting.' });
       return;
     }
-    if (password.length < 6) {
-      res.status(400).json({ error: 'Parol kamida 6 ta belgidan iborat bo‘lishi kerak.' });
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Parol 6–128 ta belgidan iborat bo‘lishi kerak.' });
       return;
     }
 
@@ -1339,8 +1494,8 @@ async function startServer(): Promise<void> {
     const rawPromo = typeof req.body?.promo_code === 'string' ? req.body.promo_code : '';
     const cleanPromo = rawPromo.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
 
-    if (!code || !password) {
-      res.status(400).json({ error: 'Kod va parolni kiriting.' });
+    if (!code || !password || password.length > 128) {
+      res.status(400).json({ error: 'Kod va parolni to‘g‘ri kiriting.' });
       return;
     }
 
@@ -1493,7 +1648,7 @@ async function startServer(): Promise<void> {
 
   app.post('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
     const code = normalizeUserCode(req.body?.code);
-    const fullName = typeof req.body?.full_name === 'string' ? req.body.full_name.trim() : '';
+    const fullName = typeof req.body?.full_name === 'string' ? req.body.full_name.trim().slice(0, 80) : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
     if (code.length < 2 || code.length > 24) {
@@ -1504,8 +1659,8 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Foydalanuvchi ism-familiyasini kiriting.' });
       return;
     }
-    if (password.length < 6) {
-      res.status(400).json({ error: 'Parol kamida 6 ta belgidan iborat bo‘lishi kerak.' });
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Parol 6–128 ta belgidan iborat bo‘lishi kerak.' });
       return;
     }
 
@@ -1547,7 +1702,7 @@ async function startServer(): Promise<void> {
     }
 
     if (typeof req.body?.full_name === 'string' && req.body.full_name.trim().length >= 2) {
-      target.full_name = req.body.full_name.trim();
+      target.full_name = req.body.full_name.trim().slice(0, 80);
     }
 
     if (typeof req.body?.branding_enabled === 'boolean') {
@@ -1567,8 +1722,8 @@ async function startServer(): Promise<void> {
     }
 
     if (typeof req.body?.password === 'string' && req.body.password.length > 0) {
-      if (req.body.password.length < 6) {
-        res.status(400).json({ error: 'Yangi parol kamida 6 ta belgidan iborat bo‘lishi kerak.' });
+      if (req.body.password.length < 6 || req.body.password.length > 128) {
+        res.status(400).json({ error: 'Yangi parol 6–128 ta belgidan iborat bo‘lishi kerak.' });
         return;
       }
       target.password_hash = hashPassword(req.body.password);
@@ -1768,10 +1923,14 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // Serve saved scanned sheet images safely (authenticated + ownership + path confinement)
+  // Serve saved scanned sheet images safely (authenticated + strict ownership + path confinement)
   app.get('/api/images/:filename', requireAuth, async (req, res) => {
     const authUser = (req as express.Request & { authUser: PublicUser }).authUser;
     const safeName = path.basename(req.params.filename);
+    if (!SAFE_IMAGE_FILENAME_RE.test(safeName)) {
+      res.status(400).json({ error: 'Noto‘g‘ri fayl nomi.' });
+      return;
+    }
     const fullPath = path.resolve(IMAGES_DIR, safeName);
     if (!fullPath.startsWith(IMAGES_DIR + path.sep)) {
       res.status(400).json({ error: 'Noto‘g‘ri fayl yo‘li.' });
@@ -1781,46 +1940,55 @@ async function startServer(): Promise<void> {
     if (authUser.role !== 'admin') {
       const db = readDb();
       const imagePath = `/api/images/${safeName}`;
-      const matchingResult = db.results.find(
+      const matchingResults = db.results.filter(
         (r) =>
           r.image_url === imagePath ||
           r.image_urls?.includes(imagePath) ||
           r.identity_crop_url === imagePath
       );
-      const ownerTest = matchingResult
-        ? db.tests.find((t) => t.id === matchingResult.test_id)
-        : null;
-      if (!ownerTest || !canAccessTest(ownerTest, authUser)) {
+      const hasAuthorizedAccess = matchingResults.some((mr) => {
+        const ownerTest = db.tests.find((t) => t.id === mr.test_id);
+        return Boolean(ownerTest && canAccessTest(ownerTest, authUser));
+      });
+      if (!hasAuthorizedAccess) {
         res.status(403).json({ error: 'Ruxsat yo‘q.' });
         return;
       }
     }
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
 
     if (fs.existsSync(fullPath)) {
       res.sendFile(fullPath);
       return;
     }
 
-    if (pgPool) {
+    const activePool = pgPool;
+    if (activePool) {
       try {
-        const imgRes = await pgPool.query<{ mime_type: string; data: Buffer }>(
+        const imgRes = await activePool.query<{ mime_type: string; data: Buffer }>(
           `SELECT mime_type, data FROM testscan_images WHERE filename = $1 LIMIT 1`,
           [safeName]
         );
         if (imgRes.rows.length > 0) {
           const row = imgRes.rows[0];
+          const safeMime =
+            row.mime_type === 'image/png' || row.mime_type === 'image/webp'
+              ? row.mime_type
+              : 'image/jpeg';
           try {
             ensureStorage();
             fs.writeFileSync(fullPath, row.data);
           } catch {
             // ignore local disk cache write errors
           }
-          res.setHeader('Content-Type', row.mime_type || 'image/jpeg');
+          res.setHeader('Content-Type', safeMime);
           res.send(row.data);
           return;
         }
       } catch (err) {
-        console.error('PostgreSQL image read error:', err);
+        console.warn('PostgreSQL image read warning:', err instanceof Error ? err.message : String(err));
       }
     }
 
@@ -2050,11 +2218,22 @@ async function startServer(): Promise<void> {
   // Restore / sync tests, classes, and student results from local device vault or JSON backup
   app.post('/api/sync/restore', requireAuth, (req, res) => {
     const authUser = (req as express.Request & { authUser: PublicUser }).authUser;
-    const incomingClasses = Array.isArray(req.body?.classes) ? req.body.classes : [];
-    const incomingTests = Array.isArray(req.body?.tests) ? req.body.tests : [];
-    const incomingResults = Array.isArray(req.body?.results) ? req.body.results : [];
+    const incomingClasses = Array.isArray(req.body?.classes) ? req.body.classes.slice(0, 500) : [];
+    const incomingTests = Array.isArray(req.body?.tests) ? req.body.tests.slice(0, 500) : [];
+    const incomingResults = Array.isArray(req.body?.results) ? req.body.results.slice(0, 5000) : [];
 
     const db = readDb();
+    const ownedImagePaths = new Set<string>();
+    for (const r of db.results) {
+      const ownerTest = db.tests.find((t) => t.id === r.test_id);
+      if (ownerTest && canAccessTest(ownerTest, authUser)) {
+        if (r.image_url) ownedImagePaths.add(r.image_url);
+        if (r.identity_crop_url) ownedImagePaths.add(r.identity_crop_url);
+        if (Array.isArray(r.image_urls)) {
+          for (const u of r.image_urls) ownedImagePaths.add(u);
+        }
+      }
+    }
     const existingClassMap = new Map(db.classes.map((c) => [c.id, c]));
     let restoredClasses = 0;
 
@@ -2078,7 +2257,7 @@ async function startServer(): Promise<void> {
         owner_id: authUser.id,
         owner_name:
           typeof rawCls.owner_name === 'string' && rawCls.owner_name.trim()
-            ? rawCls.owner_name.trim()
+            ? rawCls.owner_name.trim().slice(0, 80)
             : authUser.full_name,
       };
       db.classes.push(restoredClass);
@@ -2100,7 +2279,7 @@ async function startServer(): Promise<void> {
           : crypto.randomUUID();
       if (existingTestMap.has(tId)) continue;
 
-      const title = typeof rawTest.title === 'string' ? rawTest.title.trim() : '';
+      const title = typeof rawTest.title === 'string' ? rawTest.title.trim().slice(0, 160) : '';
       const numQ = Number(rawTest.number_of_questions);
       const rawKey = Array.isArray(rawTest.answer_key) ? rawTest.answer_key : [];
       if (!title || !Number.isInteger(numQ) || numQ < 1 || numQ > 150) continue;
@@ -2159,7 +2338,7 @@ async function startServer(): Promise<void> {
         classId && matchedClass
           ? matchedClass.name
           : typeof rawTest.class_name === 'string' && rawTest.class_name.trim()
-          ? rawTest.class_name.trim()
+          ? rawTest.class_name.trim().slice(0, 60)
           : null;
 
       const rawPointsInput = Array.isArray(rawTest.question_points) ? rawTest.question_points : null;
@@ -2180,7 +2359,7 @@ async function startServer(): Promise<void> {
         owner_id: authUser.id,
         owner_name:
           typeof rawTest.owner_name === 'string' && rawTest.owner_name.trim()
-            ? rawTest.owner_name.trim()
+            ? rawTest.owner_name.trim().slice(0, 80)
             : authUser.full_name,
       };
       db.tests.push(restoredTest);
@@ -2215,12 +2394,12 @@ async function startServer(): Promise<void> {
       );
 
       const lastName =
-        typeof rawRes.student_last_name === 'string' ? rawRes.student_last_name.trim() : '';
+        typeof rawRes.student_last_name === 'string' ? rawRes.student_last_name.trim().slice(0, 60) : '';
       const firstName =
-        typeof rawRes.student_first_name === 'string' ? rawRes.student_first_name.trim() : '';
-      const rawName = typeof rawRes.student_name === 'string' ? rawRes.student_name.trim() : '';
+        typeof rawRes.student_first_name === 'string' ? rawRes.student_first_name.trim().slice(0, 60) : '';
+      const rawName = typeof rawRes.student_name === 'string' ? rawRes.student_name.trim().slice(0, 120) : '';
       const studentName = [lastName, firstName].filter(Boolean).join(' ') || rawName || 'Nomsiz o‘quvchi';
-      const studentId = typeof rawRes.student_id === 'string' ? rawRes.student_id.trim() : '';
+      const studentId = typeof rawRes.student_id === 'string' ? rawRes.student_id.trim().slice(0, 32) : '';
       const uncertainQuestions = Array.isArray(rawRes.uncertain_questions)
         ? rawRes.uncertain_questions
             .map((n: unknown) => Number(n))
@@ -2234,20 +2413,27 @@ async function startServer(): Promise<void> {
       let syncedIdentityUrl: string | null = null;
       if (typeof rawRes.identity_crop_url === 'string' && rawRes.identity_crop_url.trim()) {
         const rawCrop = rawRes.identity_crop_url.trim();
-        const match = rawCrop.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-        if (match && rawCrop.length <= 900_000) {
+        const parsedImg = parseSafeImageDataUrl(rawCrop, 900_000, 'image/jpeg');
+        if (rawCrop.startsWith('data:') && parsedImg) {
           try {
-            const ext = match[1].includes('png') ? 'png' : 'jpg';
-            const filename = `id-${crypto.randomUUID()}.${ext}`;
-            persistImageFile(filename, Buffer.from(match[2], 'base64'), match[1]);
+            const filename = `id-${crypto.randomUUID()}.${parsedImg.ext}`;
+            persistImageFile(filename, Buffer.from(parsedImg.base64, 'base64'), parsedImg.mimeType);
             syncedIdentityUrl = `/api/images/${filename}`;
+            ownedImagePaths.add(syncedIdentityUrl);
           } catch {
             // ignore crop write error
           }
-        } else if (rawCrop.startsWith('/api/images/')) {
-          syncedIdentityUrl = rawCrop;
+        } else {
+          syncedIdentityUrl = normalizeSafeOwnedImagePath(rawCrop, ownedImagePaths);
         }
       }
+
+      const safeImageUrl = normalizeSafeOwnedImagePath(rawRes.image_url, ownedImagePaths);
+      const safeImageUrls = Array.isArray(rawRes.image_urls)
+        ? rawRes.image_urls
+            .map((u: unknown) => normalizeSafeOwnedImagePath(u, ownedImagePaths))
+            .filter((u: string | null): u is string => Boolean(u))
+        : undefined;
 
       const restoredResult: StudentResult = {
         id: rId,
@@ -2265,10 +2451,8 @@ async function startServer(): Promise<void> {
         theta_se: null,
         needs_review: Boolean(rawRes.needs_review),
         uncertain_questions: uncertainQuestions,
-        image_url: typeof rawRes.image_url === 'string' ? rawRes.image_url : null,
-        image_urls: Array.isArray(rawRes.image_urls)
-          ? rawRes.image_urls.filter((u: unknown): u is string => typeof u === 'string')
-          : undefined,
+        image_url: safeImageUrl,
+        image_urls: safeImageUrls && safeImageUrls.length > 0 ? safeImageUrls : undefined,
         identity_crop_url: syncedIdentityUrl,
         created_at: createdAt,
       };
@@ -2335,7 +2519,7 @@ async function startServer(): Promise<void> {
   // Create a new test
   app.post('/api/tests', requireAuth, requireActiveSubscription, (req, res) => {
     const authUser = (req as express.Request & { authUser: PublicUser }).authUser;
-    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 160) : '';
     const numQ = Number(req.body?.number_of_questions);
     const rawKey = Array.isArray(req.body?.answer_key) ? req.body.answer_key : [];
     const requestedFormat: TestFormat | undefined =
@@ -2601,7 +2785,7 @@ async function startServer(): Promise<void> {
 
     const rawImages: string[] = [];
     if (Array.isArray(req.body?.images)) {
-      for (const item of req.body.images) {
+      for (const item of req.body.images.slice(0, 2)) {
         if (typeof item === 'string' && item.trim()) {
           rawImages.push(item);
         }
@@ -2614,16 +2798,19 @@ async function startServer(): Promise<void> {
       throw Object.assign(new Error('Rasm yuborilmadi.'), { statusCode: 400 });
     }
 
-    const defaultMime =
-      typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'image/jpeg';
+    const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType.toLowerCase() : 'image/jpeg';
+    const fallbackMime = rawMime === 'image/png' ? 'image/png' : 'image/jpeg';
 
-    const parsedImages: ImageInputPart[] = rawImages.map((raw) => {
-      const dataUrlMatch = raw.match(/^data:([^;]+);base64,(.+)$/);
-      if (dataUrlMatch) {
-        return { mimeType: dataUrlMatch[1], base64: dataUrlMatch[2] };
+    const parsedImages: ImageInputPart[] = [];
+    for (const raw of rawImages) {
+      const parsed = parseSafeImageDataUrl(raw, 12_000_000, fallbackMime);
+      if (!parsed) {
+        throw Object.assign(new Error('Rasm formati faqat PNG, JPG yoki WebP bo‘lishi kerak.'), {
+          statusCode: 400,
+        });
       }
-      return { mimeType: defaultMime, base64: raw };
-    });
+      parsedImages.push({ mimeType: parsed.mimeType, base64: parsed.base64 });
+    }
 
     return isMilliy45
       ? await scanMilliy45SheetWithRetry(parsedImages)
@@ -2634,13 +2821,11 @@ async function startServer(): Promise<void> {
     req: express.Request
   ): Promise<{ familiya: string; ism: string }> {
     const raw = typeof req.body?.imageDataUrl === 'string' ? req.body.imageDataUrl.trim() : '';
-    if (!raw || raw.length > 600_000) {
+    const parsedImg = parseSafeImageDataUrl(raw, 600_000, 'image/jpeg');
+    if (!parsedImg) {
       throw Object.assign(new Error('Ism-familiya rasmi noto‘g‘ri.'), { statusCode: 400 });
     }
-
-    const match = raw.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-    const mimeType = match ? match[1] : 'image/jpeg';
-    const base64 = match ? match[2] : raw;
+    const { mimeType, base64 } = parsedImg;
 
     const ai = getGeminiClient();
     const response = await ai.models.generateContent({
@@ -2673,8 +2858,8 @@ async function startServer(): Promise<void> {
       familiya?: unknown;
       ism?: unknown;
     };
-    const familiya = typeof parsed.familiya === 'string' ? parsed.familiya.trim() : '';
-    const ism = typeof parsed.ism === 'string' ? parsed.ism.trim() : '';
+    const familiya = typeof parsed.familiya === 'string' ? parsed.familiya.trim().slice(0, 60) : '';
+    const ism = typeof parsed.ism === 'string' ? parsed.ism.trim().slice(0, 60) : '';
     return { familiya, ism };
   }
 
@@ -2684,8 +2869,10 @@ async function startServer(): Promise<void> {
       res.status(403).json({ error: 'So‘rov manbasi tasdiqlanmadi.' });
       return;
     }
+    const ip = req.ip || 'unknown';
     const trial = readGuestTrial(req);
-    const nextUsed = Math.min(GUEST_TRIAL_MAX_SCANS, trial.used + 1);
+    const ipUsage = recordGuestIpTrialUsage(ip, 1, 0);
+    const nextUsed = Math.min(GUEST_TRIAL_MAX_SCANS, Math.max(trial.used + 1, ipUsage.used));
     writeGuestTrialCookie(req, res, { ...trial, used: nextUsed });
     res.json({
       used: nextUsed,
@@ -2699,12 +2886,19 @@ async function startServer(): Promise<void> {
       res.status(403).json({ error: 'So‘rov manbasi tasdiqlanmadi.' });
       return;
     }
-    if (!checkGuestAiRateLimit(req.ip || 'unknown')) {
+    const ip = req.ip || 'unknown';
+    if (!checkGuestAiRateLimit(ip)) {
       res.status(429).json({ error: 'Sinov skaneri vaqtinchalik cheklandi. Birozdan so‘ng urining.' });
       return;
     }
     const trial = readGuestTrial(req);
-    if (trial.used >= GUEST_TRIAL_MAX_SCANS || trial.aiCalls >= GUEST_TRIAL_MAX_AI_CALLS) {
+    const ipUsage = getGuestIpTrialUsage(ip);
+    if (
+      trial.used >= GUEST_TRIAL_MAX_SCANS ||
+      trial.aiCalls >= GUEST_TRIAL_MAX_AI_CALLS ||
+      ipUsage.used >= GUEST_TRIAL_MAX_SCANS ||
+      ipUsage.aiCalls >= GUEST_TRIAL_MAX_AI_CALLS
+    ) {
       res.status(403).json({
         error:
           '20 ta bepul sinov skaneri tugadi. Davom etish uchun admin bergan login, parol va promokodni kiriting.',
@@ -2715,7 +2909,12 @@ async function startServer(): Promise<void> {
 
     try {
       const extraction = await executeScanExtraction(req);
-      writeGuestTrialCookie(req, res, { ...trial, aiCalls: trial.aiCalls + 1 });
+      const nextIpUsage = recordGuestIpTrialUsage(ip, 0, 1);
+      writeGuestTrialCookie(req, res, {
+        ...trial,
+        used: Math.max(trial.used, nextIpUsage.used),
+        aiCalls: Math.max(trial.aiCalls + 1, nextIpUsage.aiCalls),
+      });
       res.json(extraction);
     } catch (err) {
       const status = (err as { statusCode?: number }).statusCode || 502;
@@ -2730,19 +2929,31 @@ async function startServer(): Promise<void> {
       res.status(403).json({ error: 'So‘rov manbasi tasdiqlanmadi.' });
       return;
     }
-    if (!checkGuestAiRateLimit(req.ip || 'unknown')) {
+    const ip = req.ip || 'unknown';
+    if (!checkGuestAiRateLimit(ip)) {
       res.status(429).json({ error: 'Sinov cheklovi tugadi.' });
       return;
     }
     const trial = readGuestTrial(req);
-    if (trial.used >= GUEST_TRIAL_MAX_SCANS || trial.aiCalls >= GUEST_TRIAL_MAX_AI_CALLS) {
+    const ipUsage = getGuestIpTrialUsage(ip);
+    if (
+      trial.used >= GUEST_TRIAL_MAX_SCANS ||
+      trial.aiCalls >= GUEST_TRIAL_MAX_AI_CALLS ||
+      ipUsage.used >= GUEST_TRIAL_MAX_SCANS ||
+      ipUsage.aiCalls >= GUEST_TRIAL_MAX_AI_CALLS
+    ) {
       res.status(403).json({ error: 'Sinov limiti tugadi.', code: 'TRIAL_LIMIT_REACHED' });
       return;
     }
 
     try {
       const result = await executeReadNameExtraction(req);
-      writeGuestTrialCookie(req, res, { ...trial, aiCalls: trial.aiCalls + 1 });
+      const nextIpUsage = recordGuestIpTrialUsage(ip, 0, 1);
+      writeGuestTrialCookie(req, res, {
+        ...trial,
+        used: Math.max(trial.used, nextIpUsage.used),
+        aiCalls: Math.max(trial.aiCalls + 1, nextIpUsage.aiCalls),
+      });
       res.json(result);
     } catch (err) {
       const status = (err as { statusCode?: number }).statusCode || 502;
@@ -2794,16 +3005,21 @@ async function startServer(): Promise<void> {
 
     const totalScorable = test.answer_key.length;
     const rawLastName =
-      typeof req.body?.student_last_name === 'string' ? req.body.student_last_name.trim() : '';
+      typeof req.body?.student_last_name === 'string'
+        ? req.body.student_last_name.trim().slice(0, 60)
+        : '';
     const rawFirstName =
-      typeof req.body?.student_first_name === 'string' ? req.body.student_first_name.trim() : '';
+      typeof req.body?.student_first_name === 'string'
+        ? req.body.student_first_name.trim().slice(0, 60)
+        : '';
     const combinedInput =
-      typeof req.body?.student_name === 'string' ? req.body.student_name.trim() : '';
+      typeof req.body?.student_name === 'string' ? req.body.student_name.trim().slice(0, 120) : '';
     const studentName =
       [rawLastName, rawFirstName].filter(Boolean).join(' ') ||
       combinedInput ||
       'Nomsiz o‘quvchi';
-    const studentId = typeof req.body?.student_id === 'string' ? req.body.student_id.trim() : '';
+    const studentId =
+      typeof req.body?.student_id === 'string' ? req.body.student_id.trim().slice(0, 32) : '';
     const rawAnswers = Array.isArray(req.body?.answers) ? req.body.answers : [];
     const uncertainQuestions = Array.isArray(req.body?.uncertain_questions)
       ? req.body.uncertain_questions
@@ -2828,7 +3044,7 @@ async function startServer(): Promise<void> {
     if (saveImage) {
       const incomingImages: string[] = [];
       if (Array.isArray(req.body?.image_base64_list)) {
-        for (const item of req.body.image_base64_list) {
+        for (const item of req.body.image_base64_list.slice(0, 4)) {
           if (typeof item === 'string' && item) incomingImages.push(item);
         }
       } else if (typeof req.body?.image_base64 === 'string' && req.body.image_base64) {
@@ -2837,11 +3053,10 @@ async function startServer(): Promise<void> {
 
       for (const imgStr of incomingImages) {
         try {
-          const match = imgStr.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-          const ext = match?.[1]?.includes('png') ? 'png' : 'jpg';
-          const rawData = match ? match[2] : imgStr;
-          const filename = `${crypto.randomUUID()}.${ext}`;
-          persistImageFile(filename, Buffer.from(rawData, 'base64'), match?.[1] || 'image/jpeg');
+          const parsedImg = parseSafeImageDataUrl(imgStr, 8_000_000, 'image/jpeg');
+          if (!parsedImg) continue;
+          const filename = `${crypto.randomUUID()}.${parsedImg.ext}`;
+          persistImageFile(filename, Buffer.from(parsedImg.base64, 'base64'), parsedImg.mimeType);
           savedImageUrls.push(`/api/images/${filename}`);
         } catch (err) {
           console.error('Image save error:', err);
@@ -2852,17 +3067,15 @@ async function startServer(): Promise<void> {
     let identityCropUrl: string | null = null;
     if (
       typeof req.body?.identity_crop_base64 === 'string' &&
-      req.body.identity_crop_base64.trim() &&
-      req.body.identity_crop_base64.length <= 900_000
+      req.body.identity_crop_base64.trim()
     ) {
       try {
-        const cropStr = req.body.identity_crop_base64.trim();
-        const match = cropStr.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-        const ext = match?.[1]?.includes('png') ? 'png' : 'jpg';
-        const rawData = match ? match[2] : cropStr;
-        const filename = `id-${crypto.randomUUID()}.${ext}`;
-        persistImageFile(filename, Buffer.from(rawData, 'base64'), match?.[1] || 'image/jpeg');
-        identityCropUrl = `/api/images/${filename}`;
+        const parsedCrop = parseSafeImageDataUrl(req.body.identity_crop_base64, 900_000, 'image/jpeg');
+        if (parsedCrop) {
+          const filename = `id-${crypto.randomUUID()}.${parsedCrop.ext}`;
+          persistImageFile(filename, Buffer.from(parsedCrop.base64, 'base64'), parsedCrop.mimeType);
+          identityCropUrl = `/api/images/${filename}`;
+        }
       } catch (err) {
         console.error('Identity crop save error:', err);
       }
@@ -2924,15 +3137,15 @@ async function startServer(): Promise<void> {
 
     const lastName =
       typeof req.body?.student_last_name === 'string'
-        ? req.body.student_last_name.trim()
+        ? req.body.student_last_name.trim().slice(0, 60)
         : target.student_last_name ?? '';
     const firstName =
       typeof req.body?.student_first_name === 'string'
-        ? req.body.student_first_name.trim()
+        ? req.body.student_first_name.trim().slice(0, 60)
         : target.student_first_name ?? '';
     const studentId =
       typeof req.body?.student_id === 'string'
-        ? req.body.student_id.trim()
+        ? req.body.student_id.trim().slice(0, 32)
         : target.student_id;
 
     target.student_last_name = lastName || undefined;

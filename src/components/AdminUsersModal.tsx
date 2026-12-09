@@ -19,9 +19,11 @@ import {
   Send,
   Clock,
   Building2,
+  Film,
 } from 'lucide-react';
 import type { PromoCodeItem, PromoDuration, PublicUser } from '../types.ts';
 import { authFetch } from '../authStore.ts';
+import { AdminPromoVideoStudio } from './AdminPromoVideoStudio.tsx';
 import {
   formatDateTimeUz,
   formatSubscriptionRemaining,
@@ -50,7 +52,7 @@ export function AdminUsersModal({
   onTelegramContactUpdated,
   onClose,
 }: AdminUsersModalProps) {
-  const [activeTab, setActiveTab] = useState<'users' | 'promos'>('users');
+  const [activeTab, setActiveTab] = useState<'users' | 'promos' | 'video'>('users');
 
   const [users, setUsers] = useState<PublicUser[]>([]);
   const [loading, setLoading] = useState(false);
@@ -364,21 +366,31 @@ export function AdminUsersModal({
       onClick={onClose}
     >
       <div
-        className="w-full sm:max-w-2xl max-h-[92vh] bg-white rounded-t-3xl sm:rounded-2xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
+        className={`w-full ${
+          activeTab === 'video' ? 'sm:max-w-4xl' : 'sm:max-w-2xl'
+        } max-h-[92vh] bg-white rounded-t-3xl sm:rounded-2xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden transition-all`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 shrink-0">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-[#0F294A] text-white flex items-center justify-center">
-              {activeTab === 'promos' ? <Ticket className="w-5 h-5" /> : <Users className="w-5 h-5" />}
+              {activeTab === 'promos' ? (
+                <Ticket className="w-5 h-5" />
+              ) : activeTab === 'video' ? (
+                <Film className="w-5 h-5" />
+              ) : (
+                <Users className="w-5 h-5" />
+              )}
             </div>
             <div>
               <h2 id="admin-users-title" className="text-lg font-semibold text-slate-900 font-display">
                 Admin boshqaruvi
               </h2>
               <p className="text-xs text-slate-500">
-                Foydalanuvchilar, Telegram to‘lov aloqasi va bir martalik promokodlar
+                {activeTab === 'video'
+                  ? 'Faqat admin uchun maxsus 9:16 TestScan promo video studiyasi'
+                  : 'Foydalanuvchilar, Telegram to‘lov aloqasi va bir martalik promokodlar'}
               </p>
             </div>
           </div>
@@ -393,32 +405,46 @@ export function AdminUsersModal({
         </div>
 
         {/* Segmented Tab Switcher */}
-        <div className="px-5 pt-3 pb-2 border-b border-slate-100 bg-slate-50/70 shrink-0">
-          <div className="inline-flex rounded-xl bg-slate-200/70 p-1 gap-1 w-full sm:w-auto">
+        <div className="px-5 pt-3 pb-2 border-b border-slate-100 bg-slate-50/70 shrink-0 overflow-x-auto">
+          <div className="inline-flex rounded-xl bg-slate-200/70 p-1 gap-1 min-w-full sm:min-w-0">
             <button
               type="button"
               onClick={() => setActiveTab('users')}
-              className={`flex-1 sm:flex-none min-h-[38px] px-4 rounded-lg text-xs font-semibold transition-all inline-flex items-center justify-center gap-1.5 ${
+              className={`flex-1 sm:flex-none min-h-[38px] px-3.5 rounded-lg text-xs font-semibold transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
                 activeTab === 'users'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Users className="w-3.5 h-3.5" />
+              <Users className="w-3.5 h-3.5 shrink-0" />
               <span>Foydalanuvchilar ({users.length})</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('promos')}
-              className={`flex-1 sm:flex-none min-h-[38px] px-4 rounded-lg text-xs font-semibold transition-all inline-flex items-center justify-center gap-1.5 ${
+              className={`flex-1 sm:flex-none min-h-[38px] px-3.5 rounded-lg text-xs font-semibold transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
                 activeTab === 'promos'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Ticket className="w-3.5 h-3.5" />
+              <Ticket className="w-3.5 h-3.5 shrink-0" />
               <span>Promokodlar ({unusedPromosCount} bo‘sh)</span>
             </button>
+            {currentUser.role === 'admin' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('video')}
+                className={`flex-1 sm:flex-none min-h-[38px] px-3.5 rounded-lg text-xs font-semibold transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                  activeTab === 'video'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Film className="w-3.5 h-3.5 shrink-0 text-[#FA234C]" />
+                <span>Promo video</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -1055,6 +1081,8 @@ export function AdminUsersModal({
               </div>
             </div>
           )}
+
+          {activeTab === 'video' && currentUser.role === 'admin' && <AdminPromoVideoStudio />}
         </div>
       </div>
     </div>

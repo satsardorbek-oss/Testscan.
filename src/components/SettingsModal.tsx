@@ -488,7 +488,7 @@ export function SettingsModal({
                   <a
                     href={tgUrl}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0F294A] hover:text-[#173B6B]"
                   >
                     <Send className="w-3.5 h-3.5" />

@@ -102,7 +102,9 @@ function inkLuminance(r: number, g: number, b: number): number {
 function computeAdaptiveBinary(
   lum: Uint8Array,
   w: number,
-  h: number
+  h: number,
+  thresholdFactor = 0.83,
+  radiusFrac = 0.032
 ): Uint8Array {
   const integral = new Int32Array((w + 1) * (h + 1));
   const stride = w + 1;
@@ -118,9 +120,8 @@ function computeAdaptiveBinary(
     }
   }
 
-  const radius = Math.max(8, Math.round(Math.min(w, h) * 0.032));
+  const radius = Math.max(7, Math.round(Math.min(w, h) * radiusFrac));
   const binary = new Uint8Array(w * h);
-  const thresholdFactor = 0.83;
 
   for (let y = 0; y < h; y++) {
     const y1 = Math.max(0, y - radius);
@@ -147,14 +148,14 @@ function computeAdaptiveBinary(
 
 function matchesFinderRatio(counts: [number, number, number, number, number]): boolean {
   const total = counts[0] + counts[1] + counts[2] + counts[3] + counts[4];
-  if (total < 10) return false;
+  if (total < 7) return false;
   const moduleSize = total / 7;
-  const maxVar = Math.max(2.0, moduleSize * 0.65);
+  const maxVar = Math.max(2.0, moduleSize * 0.72);
 
   if (
     Math.abs(counts[0] - moduleSize) > maxVar ||
     Math.abs(counts[1] - moduleSize) > maxVar ||
-    Math.abs(counts[2] - 3 * moduleSize) > 2.1 * maxVar ||
+    Math.abs(counts[2] - 3 * moduleSize) > 2.2 * maxVar ||
     Math.abs(counts[3] - moduleSize) > maxVar ||
     Math.abs(counts[4] - moduleSize) > maxVar
   ) {
@@ -162,8 +163,8 @@ function matchesFinderRatio(counts: [number, number, number, number, number]): b
   }
 
   // Symmetric outer edges & gaps
-  if (Math.abs(counts[0] - counts[4]) > Math.max(3, moduleSize * 0.9)) return false;
-  if (Math.abs(counts[1] - counts[3]) > Math.max(3, moduleSize * 0.9)) return false;
+  if (Math.abs(counts[0] - counts[4]) > Math.max(3, moduleSize * 0.95)) return false;
+  if (Math.abs(counts[1] - counts[3]) > Math.max(3, moduleSize * 0.95)) return false;
   return true;
 }
 
@@ -178,7 +179,7 @@ function checkVerticalCross(
   if (cx < 0 || cx >= w || cy < 0 || cy >= h) return null;
   if (binary[cy * w + cx] !== 1) return null;
 
-  const maxScan = Math.round(expectedTotal * 1.1);
+  const maxScan = Math.round(expectedTotal * 1.15);
   const c: [number, number, number, number, number] = [0, 0, 0, 0, 0];
 
   // Center black bar split up & down
@@ -225,7 +226,7 @@ function checkVerticalCross(
   if (!matchesFinderRatio(c)) return null;
   const totalV = c[0] + c[1] + c[2] + c[3] + c[4];
   const ratioHV = totalV / expectedTotal;
-  if (ratioHV < 0.58 || ratioHV > 1.72) return null;
+  if (ratioHV < 0.55 || ratioHV > 1.8) return null;
 
   // Return true vertical center of the finder square for diagonal ring verification
   const topEdge = cy - upCenter + 1;
@@ -241,7 +242,7 @@ function checkDiagonalRing(
   cy: number,
   moduleSize: number
 ): boolean {
-  // On an axis-aligned concentric square, the white ring spans [1.5*mod .. 2.5*mod] in both X and Y.
+  // On a concentric finder square, the white ring spans [1.5*mod .. 2.5*mod] in both X and Y.
   const offset = Math.max(2, Math.round(moduleSize * 2.0));
   const dirs = [
     [1, 1],
@@ -270,112 +271,225 @@ function cross2D(o: Point2D, a: Point2D, b: Point2D): number {
   return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
 }
 
-function isValidQuad(
+interface OrientedQuadResult {
+  tl: FinderCandidate;
+  tr: FinderCandidate;
+  bl: FinderCandidate;
+  br: FinderCandidate;
+  score: number;
+}
+
+function sampleLumGray(lum: Uint8Array, w: number, h: number, px: number, py: number): number {
+  const x = Math.max(0, Math.min(w - 1, Math.round(px)));
+  const y = Math.max(0, Math.min(h - 1, Math.round(py)));
+  return lum[y * w + x];
+}
+
+/**
+ * Scores how well a given corner ordering [tl, tr, bl, br] matches TestScan's asymmetric
+ * left-margin codeBits strip (x=49, y=735..1020) vs clean white right-margin mirror (x=951),
+ * plus top identity box borders vs bottom margin.
+ */
+function scoreGrayOrientation(
+  lum: Uint8Array,
+  w: number,
+  h: number,
   tl: Point2D,
   tr: Point2D,
   bl: Point2D,
-  br: Point2D,
-  w: number,
-  h: number,
-  targetAspect: number
-): boolean {
-  // Check ordering & convexity
-  if (tl.x >= tr.x || bl.x >= br.x) return false;
-  if (tl.y >= bl.y || tr.y >= br.y) return false;
-  if (cross2D(tl, tr, br) <= 0) return false;
-  if (cross2D(tr, br, bl) <= 0) return false;
-  if (cross2D(br, bl, tl) <= 0) return false;
-  if (cross2D(bl, tl, tr) <= 0) return false;
+  br: Point2D
+): number {
+  const H = solveHomography(
+    [
+      { x: 48, y: 48 },
+      { x: 952, y: 48 },
+      { x: 48, y: 1312 },
+      { x: 952, y: 1312 },
+    ],
+    [tl, tr, bl, br]
+  );
 
-  const topW = Math.hypot(tr.x - tl.x, tr.y - tl.y);
-  const botW = Math.hypot(br.x - bl.x, br.y - bl.y);
-  const leftH = Math.hypot(bl.x - tl.x, bl.y - tl.y);
-  const rightH = Math.hypot(br.x - tr.x, br.y - tr.y);
+  // Measure LOCAL contrast between left barcode strip (x=49) and adjacent clean paper 31px inward (x=80)
+  // vs the blank right-margin mirror (x=951 vs x=920). Because pairs are only 31px apart, shadows across
+  // either side of the sheet cancel completely out.
+  let leftBarHits = 0;
+  let rightBarHits = 0;
+  let leftContrastSum = 0;
+  let rightContrastSum = 0;
+  let samples = 0;
 
-  // Must occupy meaningful area of the camera frame
-  if (Math.min(topW, botW) < w * 0.28) return false;
-  if (Math.min(leftH, rightH) < h * 0.22) return false;
+  for (let ty = 726; ty <= 1036; ty += 6) {
+    for (const dx of [-6, 0, 6]) {
+      const pL = projectPoint(H, 49 + dx, ty);
+      const pLPaper = projectPoint(H, 80, ty);
+      const pR = projectPoint(H, 951 + dx, ty);
+      const pRPaper = projectPoint(H, 920, ty);
 
-  const wRatio = Math.max(topW, botW) / Math.max(1, Math.min(topW, botW));
-  const hRatio = Math.max(leftH, rightH) / Math.max(1, Math.min(leftH, rightH));
-  if (wRatio > 1.75 || hRatio > 1.75) return false;
+      const lLum = sampleLumGray(lum, w, h, pL.x, pL.y);
+      const lRef = sampleLumGray(lum, w, h, pLPaper.x, pLPaper.y);
+      const rLum = sampleLumGray(lum, w, h, pR.x, pR.y);
+      const rRef = sampleLumGray(lum, w, h, pRPaper.x, pRPaper.y);
 
-  const avgW = (topW + botW) / 2;
-  const avgH = (leftH + rightH) / 2;
-  const measuredAspect = avgW / Math.max(1, avgH);
-
-  // Check aspect ratio compatibility with target question sheet
-  if (measuredAspect < targetAspect * 0.55 || measuredAspect > targetAspect * 1.85) {
-    return false;
+      const cL = (lRef - lLum) / Math.max(40, lRef);
+      const cR = (rRef - rLum) / Math.max(40, rRef);
+      leftContrastSum += cL;
+      rightContrastSum += cR;
+      if (cL > 0.35) leftBarHits++;
+      if (cR > 0.35) rightBarHits++;
+      samples++;
+    }
   }
 
-  return true;
+  // Secondary check: top identity box border vs adjacent white interior (shadow-invariant)
+  let topLineSignal = 0;
+  let botLineSignal = 0;
+  for (const tx of [240, 400, 600, 740]) {
+    const pTopEdge = projectPoint(H, tx, 148);
+    const pTopWhite = projectPoint(H, tx, 162);
+    topLineSignal +=
+      (sampleLumGray(lum, w, h, pTopWhite.x, pTopWhite.y) -
+        sampleLumGray(lum, w, h, pTopEdge.x, pTopEdge.y)) /
+      Math.max(40, sampleLumGray(lum, w, h, pTopWhite.x, pTopWhite.y));
+
+    const pBotEdge = projectPoint(H, tx, 1282);
+    const pBotWhite = projectPoint(H, tx, 1296);
+    botLineSignal +=
+      (sampleLumGray(lum, w, h, pBotWhite.x, pBotWhite.y) -
+        sampleLumGray(lum, w, h, pBotEdge.x, pBotEdge.y)) /
+      Math.max(40, sampleLumGray(lum, w, h, pBotWhite.x, pBotWhite.y));
+  }
+
+  const avgContrastDiff = ((leftContrastSum - rightContrastSum) / Math.max(1, samples)) * 180;
+  const hitDiff = ((leftBarHits - rightBarHits) / Math.max(1, samples)) * 220;
+  const headerBonus = (topLineSignal - botLineSignal) * 12;
+  return avgContrastDiff + hitDiff + headerBonus;
 }
 
 /**
- * Fast live detector that finds the 4 concentric ZipGrade corner finder squares.
- * Works on video, image, or canvas elements; returns null if sheet corners aren't locked.
+ * Validates a 4-point quad in either upright/180° OR 90°/270° rotated framing,
+ * rejects multi-sheet (2x2 / 1x2) mismatched outer quads via marker-to-sheet scale check,
+ * and returns the exact oriented [tl, tr, bl, br] corners.
  */
-export function detectSheetCorners(
-  source: HTMLVideoElement | HTMLCanvasElement | HTMLImageElement,
-  targetAspect: number
-): DetectedCorners | null {
-  const srcW =
-    source instanceof HTMLVideoElement
-      ? source.videoWidth
-      : source instanceof HTMLImageElement
-      ? source.naturalWidth || source.width
-      : source.width;
-  const srcH =
-    source instanceof HTMLVideoElement
-      ? source.videoHeight
-      : source instanceof HTMLImageElement
-      ? source.naturalHeight || source.height
-      : source.height;
-
-  if (!srcW || !srcH) return null;
-
-  const maxAnalysisDim = 860;
-  const scale = Math.min(1, maxAnalysisDim / Math.max(srcW, srcH));
-  const w = Math.max(64, Math.round(srcW * scale));
-  const h = Math.max(64, Math.round(srcH * scale));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return null;
-
-  ctx.drawImage(source, 0, 0, w, h);
-  const imgData = ctx.getImageData(0, 0, w, h).data;
-  return detectSheetCornersFromAnalysisRgba(imgData, w, h, scale, targetAspect);
-}
-
-/**
- * Pure RGBA corner finder operating on an analysis-resolution buffer (max dim ~540px).
- */
-export function detectSheetCornersFromAnalysisRgba(
-  imgData: Uint8ClampedArray,
+function evaluateQuad(
+  pts: [FinderCandidate, FinderCandidate, FinderCandidate, FinderCandidate],
   w: number,
   h: number,
-  scale: number,
-  targetAspect: number
-): DetectedCorners | null {
-  const lum = new Uint8Array(w * h);
-  for (let i = 0, p = 0; i < lum.length; i++, p += 4) {
-    lum[i] = Math.round(inkLuminance(imgData[p], imgData[p + 1], imgData[p + 2]));
+  targetAspect: number,
+  lum: Uint8Array
+): OrientedQuadResult | null {
+  // Check finder square size consistency across all 4 corners
+  const sizes = pts.map((p) => p.size);
+  const minSize = Math.min(...sizes);
+  const maxSize = Math.max(...sizes);
+  if (minSize <= 0 || maxSize / minSize > 2.2) return null;
+
+  // Order clockwise around centroid
+  const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25;
+  const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25;
+  const ordered = [...pts].sort(
+    (a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx)
+  ) as [FinderCandidate, FinderCandidate, FinderCandidate, FinderCandidate];
+
+  // Convexity check
+  for (let i = 0; i < 4; i++) {
+    const o = ordered[i];
+    const a = ordered[(i + 1) % 4];
+    const b = ordered[(i + 2) % 4];
+    if (cross2D(o, a, b) <= 0) return null;
   }
 
-  const binary = computeAdaptiveBinary(lum, w, h);
+  // Test the 2 orthogonal axis pairings:
+  // Shift 0/2: ordered[0]->ordered[1] is top edge (width)
+  // Shift 1/3: ordered[1]->ordered[2] is top edge (width, i.e. 90-degree rotated sheet)
+  const avgMarkerSize = (sizes[0] + sizes[1] + sizes[2] + sizes[3]) * 0.25;
+  const expectedMarkerRatio = 42 / 904; // ~0.04646 on TestScan template
+  const totalHits = pts[0].hits + pts[1].hits + pts[2].hits + pts[3].hits;
+
+  const candidatePairs: Array<{
+    a: [FinderCandidate, FinderCandidate, FinderCandidate, FinderCandidate];
+    b: [FinderCandidate, FinderCandidate, FinderCandidate, FinderCandidate];
+  }> = [
+    {
+      // [tl, tr, bl, br]
+      a: [ordered[0], ordered[1], ordered[3], ordered[2]],
+      b: [ordered[2], ordered[3], ordered[1], ordered[0]],
+    },
+    {
+      // 90° rotated
+      a: [ordered[1], ordered[2], ordered[0], ordered[3]],
+      b: [ordered[3], ordered[0], ordered[2], ordered[1]],
+    },
+  ];
+
+  let best: OrientedQuadResult | null = null;
+
+  for (const pair of candidatePairs) {
+    const [tl, tr, bl, br] = pair.a;
+    const topW = Math.hypot(tr.x - tl.x, tr.y - tl.y);
+    const botW = Math.hypot(br.x - bl.x, br.y - bl.y);
+    const leftH = Math.hypot(bl.x - tl.x, bl.y - tl.y);
+    const rightH = Math.hypot(br.x - tr.x, br.y - tr.y);
+
+    if (Math.min(topW, botW, leftH, rightH) < Math.min(w, h) * 0.18) continue;
+
+    const wRatio = Math.max(topW, botW) / Math.max(1, Math.min(topW, botW));
+    const hRatio = Math.max(leftH, rightH) / Math.max(1, Math.min(leftH, rightH));
+    if (wRatio > 1.8 || hRatio > 1.8) continue;
+
+    const avgW = (topW + botW) * 0.5;
+    const avgH = (leftH + rightH) * 0.5;
+    const measuredAspect = avgW / Math.max(1, avgH);
+
+    // Reject if aspect doesn't match sheet's 1000:1360 portrait proportions
+    if (measuredAspect < targetAspect * 0.56 || measuredAspect > targetAspect * 1.78) {
+      continue;
+    }
+
+    // Critical multi-sheet (2x2 uncut grid) guard:
+    // On a single sheet, finder square size is ~4.65% of horizontal corner span.
+    // On an uncut 2x2 page, outer corners span ~2 sheets (~2.2%), so reject < 2.8%.
+    const markerToWidthRatio = avgMarkerSize / Math.max(1, avgW);
+    if (markerToWidthRatio < 0.027 || markerToWidthRatio > 0.095) {
+      continue;
+    }
+
+    // Disambiguate 0° vs 180° using left-margin codeBits strip + top header asymmetry
+    const scoreA = scoreGrayOrientation(lum, w, h, pair.a[0], pair.a[1], pair.a[2], pair.a[3]);
+    const scoreB = scoreGrayOrientation(lum, w, h, pair.b[0], pair.b[1], pair.b[2], pair.b[3]);
+    const chosen = scoreA >= scoreB ? pair.a : pair.b;
+    const orientMargin = Math.abs(scoreA - scoreB);
+
+    const scalePenalty = (Math.abs(markerToWidthRatio - expectedMarkerRatio) / expectedMarkerRatio) * 35;
+    const aspectPenalty = Math.abs(measuredAspect - targetAspect) * 18;
+    const qualityScore = totalHits * 3 + Math.min(60, orientMargin * 0.4) - scalePenalty - aspectPenalty;
+
+    if (!best || qualityScore > best.score) {
+      best = {
+        tl: chosen[0],
+        tr: chosen[1],
+        bl: chosen[2],
+        br: chosen[3],
+        score: qualityScore,
+      };
+    }
+  }
+
+  return best;
+}
+
+function scanBinaryForFinderCandidates(
+  binary: Uint8Array,
+  w: number,
+  h: number,
+  rowStep: number
+): FinderCandidate[] {
   const candidates: FinderCandidate[] = [];
 
-  const rowStep = 2;
   for (let y = 4; y < h - 4; y += rowStep) {
     const rowOff = y * w;
     const stateCounts: [number, number, number, number, number] = [0, 0, 0, 0, 0];
     let currentState = 0; // 0=B, 1=W, 2=B, 3=W, 4=B
 
-    // Wait for first black pixel
     let x = 0;
     while (x < w && binary[rowOff + x] === 0) x++;
 
@@ -407,9 +521,8 @@ export function detectSheetCornersFromAnalysisRgba(
                 exactCy !== null &&
                 checkDiagonalRing(binary, w, h, cx, exactCy, moduleSize)
               ) {
-                // Cluster with nearby candidate
                 let merged = false;
-                const clusterDistSq = Math.pow(Math.max(12, moduleSize * 3.5), 2);
+                const clusterDistSq = Math.pow(Math.max(10, moduleSize * 3.5), 2);
                 for (const cand of candidates) {
                   if (distSq(cand, { x: cx, y: exactCy }) <= clusterDistSq) {
                     const totalHits = cand.hits + 1;
@@ -425,24 +538,15 @@ export function detectSheetCornersFromAnalysisRgba(
                   candidates.push({ x: cx, y: exactCy, size: total, hits: 1 });
                 }
               }
-
-              // Shift counts by 2 states to continue scanning overlapping runs
-              stateCounts[0] = stateCounts[2];
-              stateCounts[1] = stateCounts[3];
-              stateCounts[2] = stateCounts[4];
-              stateCounts[3] = 1;
-              stateCounts[4] = 0;
-              currentState = 3;
-              continue;
-            } else {
-              stateCounts[0] = stateCounts[2];
-              stateCounts[1] = stateCounts[3];
-              stateCounts[2] = stateCounts[4];
-              stateCounts[3] = 1;
-              stateCounts[4] = 0;
-              currentState = 3;
-              continue;
             }
+
+            stateCounts[0] = stateCounts[2];
+            stateCounts[1] = stateCounts[3];
+            stateCounts[2] = stateCounts[4];
+            stateCounts[3] = 1;
+            stateCounts[4] = 0;
+            currentState = 3;
+            continue;
           } else {
             currentState++;
             stateCounts[currentState]++;
@@ -454,59 +558,147 @@ export function detectSheetCornersFromAnalysisRgba(
     }
   }
 
-  // Keep strong multi-hit candidates (at least 2 scanline confirmations)
-  const strong = candidates
-    .filter((c) => c.hits >= 2)
-    .sort((a, b) => b.hits - a.hits)
-    .slice(0, 12);
+  return candidates;
+}
 
-  if (strong.length < 4) {
-    return null;
+export interface DetectCornersOptions {
+  highAccuracy?: boolean;
+}
+
+/**
+ * Fast live detector that finds the 4 concentric TestScan corner finder squares.
+ * Supports 0°, 90°, 180°, and 270° sheet rotations and rejects multi-sheet outer mis-pairings.
+ */
+export function detectSheetCorners(
+  source: HTMLVideoElement | HTMLCanvasElement | HTMLImageElement,
+  targetAspect: number,
+  options?: DetectCornersOptions
+): DetectedCorners | null {
+  const srcW =
+    source instanceof HTMLVideoElement
+      ? source.videoWidth
+      : source instanceof HTMLImageElement
+      ? source.naturalWidth || source.width
+      : source.width;
+  const srcH =
+    source instanceof HTMLVideoElement
+      ? source.videoHeight
+      : source instanceof HTMLImageElement
+      ? source.naturalHeight || source.height
+      : source.height;
+
+  if (!srcW || !srcH) return null;
+
+  const highAccuracy = Boolean(options?.highAccuracy);
+  const maxAnalysisDim = highAccuracy ? 1400 : 1080;
+  const scale = Math.min(1, maxAnalysisDim / Math.max(srcW, srcH));
+  const w = Math.max(64, Math.round(srcW * scale));
+  const h = Math.max(64, Math.round(srcH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+
+  ctx.drawImage(source, 0, 0, w, h);
+  const imgData = ctx.getImageData(0, 0, w, h).data;
+  return detectSheetCornersFromAnalysisRgba(imgData, w, h, scale, targetAspect, highAccuracy);
+}
+
+/**
+ * Pure RGBA corner finder operating on an analysis-resolution buffer.
+ */
+export function detectSheetCornersFromAnalysisRgba(
+  imgData: Uint8ClampedArray,
+  w: number,
+  h: number,
+  scale: number,
+  targetAspect: number,
+  highAccuracy = false
+): DetectedCorners | null {
+  const lum = new Uint8Array(w * h);
+  for (let i = 0, p = 0; i < lum.length; i++, p += 4) {
+    lum[i] = Math.round(inkLuminance(imgData[p], imgData[p + 1], imgData[p + 2]));
   }
 
-  // Pick outermost corner candidates in each quadrant relative to centroid of strong points
-  const cx = strong.reduce((s, p) => s + p.x, 0) / strong.length;
-  const cy = strong.reduce((s, p) => s + p.y, 0) / strong.length;
+  const rowStep = highAccuracy ? 1 : 2;
+  const passConfigs: Array<{ factor: number; radFrac: number }> = highAccuracy
+    ? [
+        { factor: 0.83, radFrac: 0.032 },
+        { factor: 0.89, radFrac: 0.022 },
+      ]
+    : [{ factor: 0.83, radFrac: 0.032 }];
 
-  let tl: FinderCandidate | null = null;
-  let tr: FinderCandidate | null = null;
-  let bl: FinderCandidate | null = null;
-  let br: FinderCandidate | null = null;
+  for (const cfg of passConfigs) {
+    const binary = computeAdaptiveBinary(lum, w, h, cfg.factor, cfg.radFrac);
+    const candidates = scanBinaryForFinderCandidates(binary, w, h, rowStep);
 
-  for (const p of strong) {
-    if (p.x < cx && p.y < cy) {
-      if (!tl || distSq(p, { x: 0, y: 0 }) < distSq(tl, { x: 0, y: 0 })) tl = p;
-    } else if (p.x >= cx && p.y < cy) {
-      if (!tr || distSq(p, { x: w, y: 0 }) < distSq(tr, { x: w, y: 0 })) tr = p;
-    } else if (p.x < cx && p.y >= cy) {
-      if (!bl || distSq(p, { x: 0, y: h }) < distSq(bl, { x: 0, y: h })) bl = p;
-    } else {
-      if (!br || distSq(p, { x: w, y: h }) < distSq(br, { x: w, y: h })) br = p;
+    const minHits = highAccuracy ? 2 : 2;
+    const strong = candidates
+      .filter((c) => c.hits >= minHits)
+      .sort((a, b) => b.hits - a.hits)
+      .slice(0, 12);
+
+    if (strong.length < 4) {
+      continue;
     }
+
+    let bestQuad: OrientedQuadResult | null = null;
+
+    if (strong.length === 4) {
+      bestQuad = evaluateQuad(
+        [strong[0], strong[1], strong[2], strong[3]],
+        w,
+        h,
+        targetAspect,
+        lum
+      );
+    } else {
+      // Search top-10 candidates cleanly (at most 210 4-tuples) to avoid multi-sheet or stray false pairings
+      const pool = strong.slice(0, 10);
+      for (let i = 0; i < pool.length - 3; i++) {
+        for (let j = i + 1; j < pool.length - 2; j++) {
+          for (let k = j + 1; k < pool.length - 1; k++) {
+            for (let m = k + 1; m < pool.length; m++) {
+              const res = evaluateQuad(
+                [pool[i], pool[j], pool[k], pool[m]],
+                w,
+                h,
+                targetAspect,
+                lum
+              );
+              if (res && (!bestQuad || res.score > bestQuad.score)) {
+                bestQuad = res;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (!bestQuad) {
+      continue;
+    }
+
+    const invScale = 1 / scale;
+    const { tl, tr, bl, br } = bestQuad;
+    return {
+      tl: { x: tl.x * invScale, y: tl.y * invScale },
+      tr: { x: tr.x * invScale, y: tr.y * invScale },
+      bl: { x: bl.x * invScale, y: bl.y * invScale },
+      br: { x: br.x * invScale, y: br.y * invScale },
+      norm: {
+        tl: { x: tl.x / w, y: tl.y / h },
+        tr: { x: tr.x / w, y: tr.y / h },
+        bl: { x: bl.x / w, y: bl.y / h },
+        br: { x: br.x / w, y: br.y / h },
+      },
+      candidateCount: 4,
+    };
   }
 
-  if (!tl || !tr || !bl || !br) {
-    return null;
-  }
-
-  if (!isValidQuad(tl, tr, bl, br, w, h, targetAspect)) {
-    return null;
-  }
-
-  const invScale = 1 / scale;
-  return {
-    tl: { x: tl.x * invScale, y: tl.y * invScale },
-    tr: { x: tr.x * invScale, y: tr.y * invScale },
-    bl: { x: bl.x * invScale, y: bl.y * invScale },
-    br: { x: br.x * invScale, y: br.y * invScale },
-    norm: {
-      tl: { x: tl.x / w, y: tl.y / h },
-      tr: { x: tr.x / w, y: tr.y / h },
-      bl: { x: bl.x / w, y: bl.y / h },
-      br: { x: br.x / w, y: br.y / h },
-    },
-    candidateCount: 4,
-  };
+  return null;
 }
 
 /**
@@ -706,9 +898,49 @@ function interpolateContrast(grid: CornerContrastGrid, tx: number, ty: number): 
 }
 
 /**
- * Samples locally-calibrated ink darkness (0 = paper under local illumination, 1 = corner black ink)
- * inside a circle (cx, cy, r) using 13 interior annulus points <= 0.52r that down-weight the
- * printed center letter while avoiding the outer printed circle border.
+ * Estimates the clean white paper luminance immediately surrounding bubble (cx, cy, r)
+ * from its 4 diagonal outer corners (at 1.30r outside the circle border) + optional clean
+ * inter-bubble reference point, neutralizing phone shadows and uneven desk lighting.
+ */
+function sampleLocalBubbleWhite(
+  data: Uint8ClampedArray,
+  w: number,
+  h: number,
+  H: number[],
+  cx: number,
+  cy: number,
+  r: number,
+  extraPaperRef?: { cx: number; cy: number }
+): number {
+  const d = r * 0.94;
+  const pts: Array<[number, number]> = [
+    [cx - d, cy - d],
+    [cx + d, cy - d],
+    [cx - d, cy + d],
+    [cx + d, cy + d],
+  ];
+  if (extraPaperRef) {
+    pts.push([extraPaperRef.cx, extraPaperRef.cy]);
+  }
+  const samples = pts.map(([tx, ty]) => {
+    const p = projectPoint(H, tx, ty);
+    return sampleLuminanceBilinear(data, w, h, p.x, p.y);
+  });
+  samples.sort((a, b) => a - b);
+  // Trimmed middle average (drops darkest 1 smudge + brightest 1 corner) matches illumination
+  // right at the bubble center even when a sharp shadow edge bisects the bubble.
+  if (samples.length === 4) {
+    return (samples[1] + samples[2]) * 0.5;
+  }
+  const mid = Math.floor(samples.length / 2);
+  return (samples[mid] + samples[Math.min(samples.length - 1, mid + 1)]) * 0.5;
+}
+
+/**
+ * Samples locally-calibrated ink darkness (0 = clean paper directly around THIS bubble,
+ * 1 = solid black ink scaled to local illumination) inside (cx, cy, r) using a 21-point
+ * uniform interior pattern <= 0.54r that down-weights the faint printed center letter
+ * while remaining safely inside the outer printed circle border.
  */
 function sampleBubbleDarkness(
   data: Uint8ClampedArray,
@@ -718,32 +950,55 @@ function sampleBubbleDarkness(
   grid: CornerContrastGrid,
   cx: number,
   cy: number,
-  r: number
+  r: number,
+  extraPaperRef?: { cx: number; cy: number }
 ): number {
   const offsets: Array<[number, number, number]> = [
-    [0, 0, 0.25],
-    [0.28, 0, 1.0],
-    [-0.28, 0, 1.0],
-    [0, 0.28, 1.0],
-    [0, -0.28, 1.0],
-    [0.34, 0.34, 1.0],
-    [-0.34, 0.34, 1.0],
-    [0.34, -0.34, 1.0],
-    [-0.34, -0.34, 1.0],
-    [0.52, 0, 0.9],
-    [-0.52, 0, 0.9],
-    [0, 0.52, 0.9],
-    [0, -0.52, 0.9],
+    [0, 0, 0.3],
+    // Inner ring ~0.26r
+    [0.26, 0, 0.9],
+    [-0.26, 0, 0.9],
+    [0, 0.26, 0.9],
+    [0, -0.26, 0.9],
+    [0.2, 0.2, 0.95],
+    [-0.2, 0.2, 0.95],
+    [0.2, -0.2, 0.95],
+    [-0.2, -0.2, 0.95],
+    // Outer interior ring ~0.46r..0.54r (safely clear of 1.0r printed circle stroke)
+    [0.44, 0, 1.0],
+    [-0.44, 0, 1.0],
+    [0, 0.44, 1.0],
+    [0, -0.44, 1.0],
+    [0.36, 0.36, 1.0],
+    [-0.36, 0.36, 1.0],
+    [0.36, -0.36, 1.0],
+    [-0.36, -0.36, 1.0],
+    [0.54, 0, 0.85],
+    [-0.54, 0, 0.85],
+    [0, 0.54, 0.85],
+    [0, -0.54, 0.85],
   ];
 
-  const cal = interpolateContrast(grid, cx, cy);
+  const cornerCal = interpolateContrast(grid, cx, cy);
+  const localWhite = sampleLocalBubbleWhite(data, w, h, H, cx, cy, r, extraPaperRef);
+
+  // Under shadows, white and black luminance scale proportionally with ambient light
+  const cornerRatio = Math.max(
+    0.45,
+    Math.min(0.97, cornerCal.dynRange / Math.max(60, cornerCal.lumWhite))
+  );
+  const localDynRange = Math.max(38, localWhite * cornerRatio);
+
   let totalWeight = 0;
   let weightedSum = 0;
 
   for (const [ox, oy, weight] of offsets) {
     const p = projectPoint(H, cx + ox * r, cy + oy * r);
     const lum = sampleLuminanceBilinear(data, w, h, p.x, p.y);
-    const calibratedDark = Math.max(-0.08, Math.min(1.15, (cal.lumWhite - lum) / cal.dynRange));
+    const calibratedDark = Math.max(
+      -0.08,
+      Math.min(1.15, (localWhite - lum) / localDynRange)
+    );
     weightedSum += calibratedDark * weight;
     totalWeight += weight;
   }
@@ -889,8 +1144,6 @@ export function gradeSheetInstant(
   corners: DetectedCorners,
   isMilliy45 = questionCount === 45
 ): ScanExtractionResult {
-  const tpl = getOmrTemplate(questionCount, isMilliy45);
-
   const srcW =
     source instanceof HTMLVideoElement
       ? source.videoWidth
@@ -918,8 +1171,8 @@ export function gradeSheetInstant(
 }
 
 /**
- * Refines a detected finder corner center to sub-pixel precision by computing the
- * centroid of its isolated inner black square inside the surrounding white ring.
+ * Refines a detected finder corner center to sub-pixel precision using 3 iterative
+ * weighted-centroid passes on its inner black square inside the surrounding white ring.
  */
 function refineCornerCenter(
   data: Uint8ClampedArray,
@@ -928,44 +1181,56 @@ function refineCornerCenter(
   approx: Point2D,
   estInnerRadiusPx: number
 ): Point2D {
-  const win = Math.max(8, Math.round(estInnerRadiusPx * 1.45));
-  const x0 = Math.max(0, Math.round(approx.x - win));
-  const x1 = Math.min(w - 1, Math.round(approx.x + win));
-  const y0 = Math.max(0, Math.round(approx.y - win));
-  const y1 = Math.min(h - 1, Math.round(approx.y + win));
+  let cx = approx.x;
+  let cy = approx.y;
 
-  let minLum = 255;
-  let maxLum = 0;
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const idx = (y * w + x) * 4;
-      const lum = inkLuminance(data[idx], data[idx + 1], data[idx + 2]);
-      if (lum < minLum) minLum = lum;
-      if (lum > maxLum) maxLum = lum;
-    }
-  }
-  const thresh = (minLum + maxLum) * 0.5;
-  let sumX = 0;
-  let sumY = 0;
-  let count = 0;
-  // Pass 1: find center of inner square only (skip outer border ring by capping radius to 0.95*win)
-  const maxR2 = (estInnerRadiusPx * 1.25) * (estInnerRadiusPx * 1.25);
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const dx = x - approx.x;
-      const dy = y - approx.y;
-      if (dx * dx + dy * dy > maxR2) continue;
-      const idx = (y * w + x) * 4;
-      const lum = inkLuminance(data[idx], data[idx + 1], data[idx + 2]);
-      if (lum < thresh) {
-        sumX += x;
-        sumY += y;
-        count++;
+  for (let pass = 0; pass < 3; pass++) {
+    const win = Math.max(8, Math.round(estInnerRadiusPx * (pass === 0 ? 1.55 : 1.45)));
+    const x0 = Math.max(0, Math.round(cx - win));
+    const x1 = Math.min(w - 1, Math.round(cx + win));
+    const y0 = Math.max(0, Math.round(cy - win));
+    const y1 = Math.min(h - 1, Math.round(cy + win));
+
+    let minLum = 255;
+    let maxLum = 0;
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const idx = (y * w + x) * 4;
+        const lum = inkLuminance(data[idx], data[idx + 1], data[idx + 2]);
+        if (lum < minLum) minLum = lum;
+        if (lum > maxLum) maxLum = lum;
       }
     }
+
+    const thresh = minLum + (maxLum - minLum) * 0.45;
+    let sumWX = 0;
+    let sumWY = 0;
+    let sumW = 0;
+    let count = 0;
+    // Inner square half-width = 1.5*mod; outer black ring starts at 2.5*mod = 1.667*estInnerRadiusPx
+    const maxR2 = Math.pow(estInnerRadiusPx * (pass === 0 ? 1.38 : 1.32), 2);
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const dx = x - cx;
+        const dy = y - cy;
+        if (dx * dx + dy * dy > maxR2) continue;
+        const idx = (y * w + x) * 4;
+        const lum = inkLuminance(data[idx], data[idx + 1], data[idx + 2]);
+        if (lum < thresh) {
+          const weight = Math.max(1, thresh - lum);
+          sumWX += x * weight;
+          sumWY += y * weight;
+          sumW += weight;
+          count++;
+        }
+      }
+    }
+    if (count < 6 || sumW <= 0) break;
+    cx = sumWX / sumW;
+    cy = sumWY / sumW;
   }
-  if (count < 9) return approx;
-  return { x: sumX / count, y: sumY / count };
+
+  return { x: cx, y: cy };
 }
 
 /**
@@ -1027,6 +1292,67 @@ function refineSolidMarkerCenter(
 }
 
 /**
+ * Verifies 0° vs 180° orientation on full-res RGBA using the exact template codeBits
+ * on the left margin vs blank white right margin, swapping [tl,tr,bl,br] if upside down.
+ */
+function ensureUprightCornersFromRgba(
+  data: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  corners: { tl: Point2D; tr: Point2D; bl: Point2D; br: Point2D },
+  tpl: OmrSheetTemplate,
+  isMilliy45: boolean
+): { tl: Point2D; tr: Point2D; bl: Point2D; br: Point2D } {
+  const barStartY = isMilliy45 ? 740 : 730;
+  const barEndY = barStartY + (tpl.codeBits.length - 1) * 28 + 14;
+
+  const scoreAssignment = (tl: Point2D, tr: Point2D, bl: Point2D, br: Point2D): number => {
+    const H = solveHomography(
+      [
+        { x: tpl.markers.tl.cx, y: tpl.markers.tl.cy },
+        { x: tpl.markers.tr.cx, y: tpl.markers.tr.cy },
+        { x: tpl.markers.bl.cx, y: tpl.markers.bl.cy },
+        { x: tpl.markers.br.cx, y: tpl.markers.br.cy },
+      ],
+      [tl, tr, bl, br]
+    );
+
+    let total = 0;
+    for (let ty = barStartY; ty <= barEndY; ty += 6) {
+      for (const dx of [-6, 0, 6]) {
+        const pL = projectPoint(H, 49 + dx, ty);
+        const pLPaper = projectPoint(H, 80, ty);
+        const pR = projectPoint(H, 951 + dx, ty);
+        const pRPaper = projectPoint(H, 920, ty);
+
+        const lumL = sampleLuminanceBilinear(data, srcW, srcH, pL.x, pL.y);
+        const refL = sampleLuminanceBilinear(data, srcW, srcH, pLPaper.x, pLPaper.y);
+        const lumR = sampleLuminanceBilinear(data, srcW, srcH, pR.x, pR.y);
+        const refR = sampleLuminanceBilinear(data, srcW, srcH, pRPaper.x, pRPaper.y);
+
+        const cL = (refL - lumL) / Math.max(40, refL);
+        const cR = (refR - lumR) / Math.max(40, refR);
+        total += (cL - cR) * 100;
+      }
+    }
+    return total;
+  };
+
+  const normalScore = scoreAssignment(corners.tl, corners.tr, corners.bl, corners.br);
+  const flippedScore = scoreAssignment(corners.br, corners.bl, corners.tr, corners.tl);
+
+  if (flippedScore > normalScore + 80) {
+    return {
+      tl: corners.br,
+      tr: corners.bl,
+      bl: corners.tr,
+      br: corners.tl,
+    };
+  }
+  return corners;
+}
+
+/**
  * Pure RGBA OMR grader given detected corner coordinates.
  */
 export function gradeSheetFromRgba(
@@ -1037,20 +1363,24 @@ export function gradeSheetFromRgba(
   corners: DetectedCorners,
   isMilliy45 = questionCount === 45
 ): ScanExtractionResult {
-  const tpl = getOmrTemplate(questionCount, isMilliy45);
+  const useMilliy = questionCount === 45 && isMilliy45;
+  const tpl = getOmrTemplate(questionCount, useMilliy);
+
+  const upright = ensureUprightCornersFromRgba(data, srcW, srcH, corners, tpl, useMilliy);
+
   const estSheetWidthPx = Math.hypot(
-    corners.tr.x - corners.tl.x,
-    corners.tr.y - corners.tl.y
+    upright.tr.x - upright.tl.x,
+    upright.tr.y - upright.tl.y
   );
   // Inner black square half-width is 1.5 * (markerSize / 7) / (tr.cx - tl.cx) of sheet width
   const markerSpanTpl = tpl.markers.tr.cx - tpl.markers.tl.cx;
   const estInnerRadiusPx =
     estSheetWidthPx * ((1.5 * (tpl.markers.size / 7)) / markerSpanTpl);
 
-  const refinedTL = refineCornerCenter(data, srcW, srcH, corners.tl, estInnerRadiusPx);
-  const refinedTR = refineCornerCenter(data, srcW, srcH, corners.tr, estInnerRadiusPx);
-  const refinedBL = refineCornerCenter(data, srcW, srcH, corners.bl, estInnerRadiusPx);
-  const refinedBR = refineCornerCenter(data, srcW, srcH, corners.br, estInnerRadiusPx);
+  const refinedTL = refineCornerCenter(data, srcW, srcH, upright.tl, estInnerRadiusPx);
+  const refinedTR = refineCornerCenter(data, srcW, srcH, upright.tr, estInnerRadiusPx);
+  const refinedBL = refineCornerCenter(data, srcW, srcH, upright.bl, estInnerRadiusPx);
+  const refinedBR = refineCornerCenter(data, srcW, srcH, upright.br, estInnerRadiusPx);
 
   const H = solveHomography(
     [
@@ -1098,7 +1428,7 @@ export function gradeSheetFromRgba(
 
   const calGrid = measureSheetContrastGrid(data, srcW, srcH, H, tpl);
 
-  // 1. Decode ID raqam bubbles
+  // 1. Decode ID raqam bubbles (if template includes idColumns)
   let decodedId = '';
   for (const col of tpl.idColumns) {
     const scores = col.bubbles.map((b) =>
@@ -1132,40 +1462,47 @@ export function gradeSheetFromRgba(
 
   for (const q of tpl.questions) {
     const qH = selectH(q.bubbles[0].cy);
-    const scores = q.bubbles.map((b) =>
-      sampleBubbleDarkness(data, srcW, srcH, qH, calGrid, b.cx, b.cy, b.r)
-    );
 
     if (q.kind === 'open_ab') {
-      // 2-option teacher ✓ / ✗ bubbles: teacher only needs to fill ✓ for correct answers;
-      // leaving both blank (or filling ✗) counts cleanly as '0' (wrong) without uncertain warning.
-      const refDark = q.paperRef
-        ? sampleBubbleDarkness(data, srcW, srcH, selectH(q.paperRef.cy), calGrid, q.paperRef.cx, q.paperRef.cy, 8)
-        : Math.min(scores[0], scores[1]);
+      // 2-option teacher ✓ / ✗ bubbles: printed circle border + center ✓/✗ glyph yield ~0.08..0.25
+      // baseline darkness even when empty. A real pen or pencil fill reaches ~0.40..0.95.
+      // Requiring maxScore >= 0.31 guarantees empty ✓/✗ pairs never false-trigger '1' (to'g'ri),
+      // while leaving both blank (or filling ✗) cleanly grades as '0' (xato).
+      const scores = q.bubbles.map((b) =>
+        sampleBubbleDarkness(data, srcW, srcH, qH, calGrid, b.cx, b.cy, b.r, q.paperRef)
+      );
+      const sCheck = scores[0];
+      const sCross = scores[1];
+      const maxScore = Math.max(sCheck, sCross);
+      const minScore = Math.min(sCheck, sCross);
 
-      const dCheck = scores[0] - refDark;
-      const dCross = scores[1] - refDark;
-      const maxDiff = Math.max(dCheck, dCross);
-      const minDiff = Math.min(dCheck, dCross);
-
-      if (maxDiff < 0.11) {
+      if (maxScore < 0.31) {
         // Neither ✓ nor ✗ filled -> automatically Xato ('0'), not uncertain
         answers.push('0');
-      } else if (minDiff >= 0.17 && maxDiff - minDiff < 0.09) {
+      } else if (minScore >= 0.34 && maxScore - minScore < 0.11) {
         // Both ✓ and ✗ filled -> ambiguous conflict
         answers.push(null);
         uncertainQuestions.push(q.itemIndex + 1);
-      } else if (dCheck >= dCross) {
-        answers.push('1');
-        if (dCheck < 0.16 && dCheck - dCross < 0.10) {
+      } else if (sCheck >= sCross) {
+        if (sCheck - sCross < 0.10) {
+          answers.push(null);
           uncertainQuestions.push(q.itemIndex + 1);
+        } else {
+          answers.push('1');
+          if (sCheck < 0.36 && sCheck - sCross < 0.14) {
+            uncertainQuestions.push(q.itemIndex + 1);
+          }
         }
       } else {
         // ✗ filled
         answers.push('0');
       }
     } else {
-      // 4-option or 6-option MC row: compare against 2nd lightest bubble in the exact same row
+      // 4-option or 6-option MC row: each bubble is locally white-calibrated right around itself,
+      // then compared against the 2nd lightest bubble in the same row to cancel printed A/B/C/D ink.
+      const scores = q.bubbles.map((b) =>
+        sampleBubbleDarkness(data, srcW, srcH, qH, calGrid, b.cx, b.cy, b.r)
+      );
       const sorted = [...scores].sort((a, b) => a - b);
       const baseline = sorted[1];
       const diffs = scores.map((s) => s - baseline);
@@ -1183,17 +1520,17 @@ export function gradeSheetFromRgba(
         }
       });
 
-      if (max1 < 0.11) {
+      if (max1 < 0.105) {
         // Blank / unmarked
         answers.push(null);
         uncertainQuestions.push(q.itemIndex + 1);
-      } else if (max2 >= 0.16 && max1 - max2 < 0.08) {
+      } else if (max2 >= 0.24 || (max2 >= 0.16 && max1 - max2 < 0.10)) {
         // Double-filled bubble
         answers.push(null);
         uncertainQuestions.push(q.itemIndex + 1);
       } else {
         answers.push(q.bubbles[bestIdx].value);
-        if (max1 < 0.16 && max1 - max2 < 0.10) {
+        if (max1 < 0.155 && max1 - max2 < 0.095) {
           uncertainQuestions.push(q.itemIndex + 1);
         }
       }

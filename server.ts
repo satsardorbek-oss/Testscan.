@@ -1128,6 +1128,26 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+let cachedTtsAi: GoogleGenAI | null = null;
+function getTtsGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY sozlanmagan. Iltimos, Secrets panelida API kalitni tekshiring.');
+  }
+  if (!cachedTtsAi) {
+    cachedTtsAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedTtsAi;
+}
+
 interface ImageInputPart {
   mimeType: string;
   base64: string;
@@ -2069,6 +2089,86 @@ async function startServer(): Promise<void> {
     db.telegram_contact = sanitized;
     writeDb(db);
     res.json({ telegramContact: sanitized });
+  });
+
+  app.post('/api/admin/promo-voiceover', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const rawSegments = Array.isArray(req.body?.segments) ? req.body.segments : [];
+      if (rawSegments.length === 0 || rawSegments.length > 8) {
+        res.status(400).json({ error: 'Kamida 1 ta va ko‘pi bilan 8 ta matn bo‘lagi yuboring.' });
+        return;
+      }
+
+      const ALLOWED_VOICES = new Set(['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']);
+      const requestedVoice = typeof req.body?.voiceName === 'string' ? req.body.voiceName.trim() : 'Puck';
+      const voiceName = ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : 'Puck';
+      const stylePrompt =
+        typeof req.body?.style === 'string' && req.body.style.trim()
+          ? req.body.style.trim().slice(0, 180)
+          : 'Energetic, warm, crystal-clear commercial presenter speaking Uzbek smoothly at an upbeat pace';
+
+      const cleanSegments = rawSegments
+        .map((seg: unknown, idx: number) => {
+          const item = (seg && typeof seg === 'object' ? seg : {}) as Record<string, unknown>;
+          const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 40) : `seg-${idx}`;
+          const time = typeof item.time === 'number' && Number.isFinite(item.time) ? Math.max(0, item.time) : 0;
+          const text = typeof item.text === 'string' ? item.text.trim().slice(0, 260) : '';
+          return { id, time, text };
+        })
+        .filter((s: { text: string }) => s.text.length > 0);
+
+      if (cleanSegments.length === 0) {
+        res.status(400).json({ error: 'Diktor o‘qishi uchun matn bo‘sh bo‘lmasligi kerak.' });
+        return;
+      }
+
+      const ttsAi = getTtsGeminiClient();
+      const clips = await Promise.all(
+        cleanSegments.map(async (seg: { id: string; time: number; text: string }) => {
+          const response = await ttsAi.models.generateContent({
+            model: 'gemini-3.8-flash-lite-tts',
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: seg.text,
+                    speechMetadata: {
+                      style: stylePrompt,
+                    },
+                  },
+                ],
+              },
+            ],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
+              },
+            },
+          });
+
+          const wavBase64 = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+          if (!wavBase64) {
+            throw new Error(`"${seg.id}" bo‘lagi uchun ovoz yaratib bo‘lmadi.`);
+          }
+          return {
+            id: seg.id,
+            time: seg.time,
+            text: seg.text,
+            wavBase64,
+          };
+        })
+      );
+
+      res.json({ voiceName, clips });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Diktor ovozini yaratishda xatolik.';
+      const statusCode = message.includes('GEMINI_API_KEY') ? 503 : 500;
+      res.status(statusCode).json({ error: message });
+    }
   });
 
   // User subscription status & single-use promo redemption

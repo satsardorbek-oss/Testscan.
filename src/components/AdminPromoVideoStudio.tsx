@@ -10,7 +10,23 @@ import {
   Loader2,
   CheckCircle2,
   Sparkles,
+  Mic,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
+import {
+  DEFAULT_VOICEOVER_SCRIPT,
+  REALISTIC_CHAPTERS,
+  REALISTIC_DURATION_S,
+  decodeVoiceoverWavClips,
+  ensureBundledVoiceBuffers,
+  ensureRealisticPromoAssets,
+  preloadBundledVoiceBytes,
+  renderRealisticPromoFrame,
+  scheduleRealisticPromoTrack,
+  type DecodedVoiceClip,
+  type VoiceoverSegment,
+} from './realisticPromoRenderer';
 
 const VIDEO_W = 1080;
 const VIDEO_H = 1920;
@@ -1680,6 +1696,8 @@ export function AdminPromoVideoStudio() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const stopAudioRef = useRef<(() => void) | null>(null);
 
+  const [promoStyle, setPromoStyle] = useState<'realistic' | 'apple'>('realistic');
+  const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9'>('9:16');
   const [siteUrl, setSiteUrl] = useState('testscan-91uh.onrender.com');
   const [playing, setPlaying] = useState(true);
   const [muted, setMuted] = useState(true);
@@ -1688,8 +1706,74 @@ export function AdminPromoVideoStudio() {
   const [exportDoneNotice, setExportDoneNotice] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
 
-  const playTimeRef = useRef(1.25); // Start directly on vibrant crimson Lock Screen so first impression pops immediately!
+  const [voiceScript, setVoiceScript] = useState<VoiceoverSegment[]>(() =>
+    DEFAULT_VOICEOVER_SCRIPT.map((s) => ({ ...s }))
+  );
+  const [voiceName, setVoiceName] = useState<'Puck' | 'Kore' | 'Fenrir' | 'Charon' | 'Zephyr'>('Puck');
+  const [rawVoiceClips, setRawVoiceClips] = useState<
+    Array<{ id: string; time: number; text: string; wavBase64: string }>
+  >([]);
+  const [generatingVoice, setGeneratingVoice] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+  const [showScriptEditor, setShowScriptEditor] = useState(false);
+
+  const effectiveAspect: '9:16' | '16:9' = promoStyle === 'apple' ? '9:16' : aspectRatio;
+  const videoW = effectiveAspect === '16:9' ? 1920 : VIDEO_W;
+  const videoH = effectiveAspect === '16:9' ? 1080 : VIDEO_H;
+  const totalDuration = promoStyle === 'realistic' ? REALISTIC_DURATION_S : TOTAL_DURATION_S;
+  const activeChapters = promoStyle === 'realistic' ? REALISTIC_CHAPTERS : CHAPTERS;
+
+  const playTimeRef = useRef(0.4); // Start on sunlit teacher hero opening frame
   const lastFrameMsRef = useRef<number | null>(null);
+  const audioEpochRef = useRef(0);
+
+  useEffect(() => {
+    void ensureRealisticPromoAssets();
+    void preloadBundledVoiceBytes();
+  }, []);
+
+  const renderFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, t: number) => {
+      if (promoStyle === 'realistic') {
+        renderRealisticPromoFrame(
+          ctx,
+          t,
+          siteUrl,
+          videoW,
+          videoH,
+          voiceScript,
+          true
+        );
+      } else {
+        renderPromoVideoFrame(ctx, t, siteUrl);
+      }
+    },
+    [promoStyle, siteUrl, videoH, videoW, voiceScript]
+  );
+
+  const scheduleAudio = useCallback(
+    (
+      audioCtx: AudioContext,
+      dest: AudioNode,
+      when: number,
+      offsetSec: number,
+      decodedVoice: DecodedVoiceClip[] = []
+    ) => {
+      if (promoStyle === 'realistic') {
+        return scheduleRealisticPromoTrack(
+          audioCtx,
+          dest,
+          when,
+          offsetSec,
+          totalDuration,
+          decodedVoice
+        );
+      }
+      return scheduleGrooveTrack(audioCtx, dest, when, offsetSec, totalDuration);
+    },
+    [promoStyle, totalDuration]
+  );
 
   const syncScrubberDom = useCallback((t: number) => {
     if (rangeRef.current) {
@@ -1701,6 +1785,7 @@ export function AdminPromoVideoStudio() {
   }, []);
 
   const stopLiveAudio = useCallback(() => {
+    audioEpochRef.current += 1;
     if (stopAudioRef.current) {
       stopAudioRef.current();
       stopAudioRef.current = null;
@@ -1712,9 +1797,16 @@ export function AdminPromoVideoStudio() {
   }, []);
 
   const startLiveAudioFrom = useCallback(
-    (offsetSec: number, forceUnmute = false) => {
+    (
+      offsetSec: number,
+      forceUnmute = false,
+      overrideClips?: Array<{ id: string; time: number; text: string; wavBase64: string }>
+    ) => {
       stopLiveAudio();
       if (muted && !forceUnmute) return;
+      const epoch = audioEpochRef.current;
+      const activeClips = overrideClips ?? rawVoiceClips;
+
       try {
         const AudioCtx =
           window.AudioContext ||
@@ -1722,18 +1814,39 @@ export function AdminPromoVideoStudio() {
         if (!AudioCtx) return;
         const ctx = new AudioCtx();
         audioCtxRef.current = ctx;
-        stopAudioRef.current = scheduleGrooveTrack(
-          ctx,
-          ctx.destination,
-          ctx.currentTime + 0.03,
-          offsetSec,
-          TOTAL_DURATION_S
-        );
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => {});
+        }
+
+        if (promoStyle === 'realistic') {
+          const voicePromise =
+            activeClips.length > 0
+              ? decodeVoiceoverWavClips(ctx, activeClips)
+              : ensureBundledVoiceBuffers(ctx);
+          void voicePromise.then((decoded) => {
+            if (audioEpochRef.current !== epoch || audioCtxRef.current !== ctx) return;
+            stopAudioRef.current = scheduleAudio(
+              ctx,
+              ctx.destination,
+              ctx.currentTime + 0.03,
+              offsetSec,
+              decoded
+            );
+          });
+        } else {
+          stopAudioRef.current = scheduleAudio(
+            ctx,
+            ctx.destination,
+            ctx.currentTime + 0.03,
+            offsetSec,
+            []
+          );
+        }
       } catch {
         // ignore audio restriction
       }
     },
-    [muted, stopLiveAudio]
+    [muted, promoStyle, rawVoiceClips, scheduleAudio, stopLiveAudio]
   );
 
   // Smooth 60fps Canvas Loop (zero React state re-renders per frame!)
@@ -1752,7 +1865,7 @@ export function AdminPromoVideoStudio() {
 
       if (playing && !exporting) {
         playTimeRef.current += Math.min(0.05, Math.max(0, dt));
-        if (playTimeRef.current >= TOTAL_DURATION_S) {
+        if (playTimeRef.current >= totalDuration) {
           playTimeRef.current = 0;
           if (!muted) {
             startLiveAudioFrom(0);
@@ -1761,18 +1874,18 @@ export function AdminPromoVideoStudio() {
         syncScrubberDom(playTimeRef.current);
       }
 
-      renderPromoVideoFrame(ctx, playTimeRef.current, siteUrl);
+      renderFrame(ctx, playTimeRef.current);
       rafRef.current = requestAnimationFrame(tick);
     };
 
-    renderPromoVideoFrame(ctx, playTimeRef.current, siteUrl);
+    renderFrame(ctx, playTimeRef.current);
     syncScrubberDom(playTimeRef.current);
     rafRef.current = requestAnimationFrame(tick);
     return () => {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       lastFrameMsRef.current = null;
     };
-  }, [exporting, muted, playing, siteUrl, startLiveAudioFrom, syncScrubberDom]);
+  }, [exporting, muted, playing, renderFrame, startLiveAudioFrom, syncScrubberDom, totalDuration]);
 
   useEffect(() => {
     return () => {
@@ -1822,6 +1935,103 @@ export function AdminPromoVideoStudio() {
     }
   };
 
+  const handleSelectStyle = (nextStyle: 'realistic' | 'apple') => {
+    if (exporting || nextStyle === promoStyle) return;
+    const startOffset = nextStyle === 'realistic' ? 0.4 : 1.25;
+    playTimeRef.current = startOffset;
+    syncScrubberDom(startOffset);
+    setPromoStyle(nextStyle);
+    setExportDoneNotice(null);
+    setExportError(null);
+    if (playing && !muted) {
+      stopLiveAudio();
+      const epoch = audioEpochRef.current;
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          audioCtxRef.current = ctx;
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => {});
+          }
+          const nextTotal = nextStyle === 'realistic' ? REALISTIC_DURATION_S : TOTAL_DURATION_S;
+          if (nextStyle === 'realistic') {
+            const voicePromise =
+              rawVoiceClips.length > 0
+                ? decodeVoiceoverWavClips(ctx, rawVoiceClips)
+                : ensureBundledVoiceBuffers(ctx);
+            void voicePromise.then((decoded) => {
+              if (audioEpochRef.current !== epoch || audioCtxRef.current !== ctx) return;
+              stopAudioRef.current = scheduleRealisticPromoTrack(
+                ctx,
+                ctx.destination,
+                ctx.currentTime + 0.03,
+                startOffset,
+                nextTotal,
+                decoded
+              );
+            });
+          } else {
+            stopAudioRef.current = scheduleGrooveTrack(
+              ctx,
+              ctx.destination,
+              ctx.currentTime + 0.03,
+              startOffset,
+              nextTotal
+            );
+          }
+        }
+      } catch {
+        // ignore audio restriction
+      }
+    }
+  };
+
+  const handleGenerateVoiceover = async () => {
+    if (generatingVoice || exporting) return;
+    setVoiceError(null);
+    setVoiceNotice(null);
+    setGeneratingVoice(true);
+    try {
+      const resp = await fetch('/api/admin/promo-voiceover', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          voiceName,
+          segments: voiceScript.map((s) => ({
+            id: s.id,
+            time: s.time,
+            text: s.text,
+          })),
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        clips?: Array<{ id: string; time: number; text: string; wavBase64: string }>;
+        error?: string;
+      };
+      if (!resp.ok || !Array.isArray(data.clips) || data.clips.length === 0) {
+        throw new Error(data.error || 'Diktor ovozini yaratib bo‘lmadi.');
+      }
+
+      setRawVoiceClips(data.clips);
+      setVoiceNotice(`Tayyor! ${data.clips.length} ta jonli diktor ovozi (${voiceName}) videoga biriktirildi.`);
+      playTimeRef.current = 0;
+      syncScrubberDom(0);
+      setPlaying(true);
+      setMuted(false);
+      startLiveAudioFrom(0, true, data.clips);
+    } catch (err) {
+      setVoiceError(
+        err instanceof Error ? err.message : 'Diktor ovozini yaratishda xatolik yuz berdi.'
+      );
+    } finally {
+      setGeneratingVoice(false);
+    }
+  };
+
   const handleExportVideo = async () => {
     if (exporting) return;
     setExportError(null);
@@ -1832,9 +2042,12 @@ export function AdminPromoVideoStudio() {
     setExportProgress(0);
 
     try {
+      if (promoStyle === 'realistic') {
+        await ensureRealisticPromoAssets();
+      }
       const exportCanvas = document.createElement('canvas');
-      exportCanvas.width = VIDEO_W;
-      exportCanvas.height = VIDEO_H;
+      exportCanvas.width = videoW;
+      exportCanvas.height = videoH;
       const eCtx = exportCanvas.getContext('2d');
       if (!eCtx) throw new Error('Video canvas yaratib bo‘lmadi.');
 
@@ -1856,13 +2069,22 @@ export function AdminPromoVideoStudio() {
           (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (AudioCtx) {
           recAudioCtx = new AudioCtx();
+          if (recAudioCtx.state === 'suspended') {
+            await recAudioCtx.resume().catch(() => {});
+          }
           const dest = recAudioCtx.createMediaStreamDestination();
-          stopRecAudio = scheduleGrooveTrack(
+          const decodedVoice =
+            promoStyle === 'realistic'
+              ? rawVoiceClips.length > 0
+                ? await decodeVoiceoverWavClips(recAudioCtx, rawVoiceClips)
+                : await ensureBundledVoiceBuffers(recAudioCtx)
+              : [];
+          stopRecAudio = scheduleAudio(
             recAudioCtx,
             dest,
             recAudioCtx.currentTime + 0.04,
             0,
-            TOTAL_DURATION_S
+            decodedVoice
           );
           combinedStream = new MediaStream([
             ...canvasStream.getVideoTracks(),
@@ -1886,7 +2108,7 @@ export function AdminPromoVideoStudio() {
       const recorder = mimeType
         ? new MediaRecorder(combinedStream, {
             mimeType,
-            videoBitsPerSecond: 7_500_000,
+            videoBitsPerSecond: 14_000_000,
           })
         : new MediaRecorder(combinedStream);
 
@@ -1907,17 +2129,17 @@ export function AdminPromoVideoStudio() {
       await new Promise<void>((resolve) => {
         const step = () => {
           const elapsed = (performance.now() - startMs) / 1000;
-          const clampedT = Math.min(TOTAL_DURATION_S, elapsed);
-          renderPromoVideoFrame(eCtx, clampedT, siteUrl);
+          const clampedT = Math.min(totalDuration, elapsed);
+          renderFrame(eCtx, clampedT);
 
           const pCtx = canvasRef.current?.getContext('2d');
-          if (pCtx) renderPromoVideoFrame(pCtx, clampedT, siteUrl);
+          if (pCtx) renderFrame(pCtx, clampedT);
 
           playTimeRef.current = clampedT;
           syncScrubberDom(clampedT);
-          setExportProgress(Math.round((clampedT / TOTAL_DURATION_S) * 100));
+          setExportProgress(Math.round((clampedT / totalDuration) * 100));
 
-          if (elapsed >= TOTAL_DURATION_S) {
+          if (elapsed >= totalDuration) {
             resolve();
           } else {
             requestAnimationFrame(step);
@@ -1932,16 +2154,21 @@ export function AdminPromoVideoStudio() {
       if (recAudioCtx) recAudioCtx.close().catch(() => {});
 
       const ext = isMp4 ? 'mp4' : 'webm';
+      const aspectTag = effectiveAspect === '16:9' ? '16x9' : '9x16';
+      const fileName =
+        promoStyle === 'realistic'
+          ? `TestScan-Realistik-${aspectTag}.${ext}`
+          : `TestScan-Promo-9x16.${ext}`;
       const fileUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = fileUrl;
-      a.download = `TestScan-Promo-9x16.${ext}`;
+      a.download = fileName;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(fileUrl);
 
-      setExportDoneNotice(`Tayyor! TestScan-Promo-9x16.${ext} (1080×1920) yuklab olindi.`);
+      setExportDoneNotice(`Tayyor! ${fileName} (${videoW}×${videoH}) yuklab olindi.`);
       playTimeRef.current = 0;
       syncScrubberDom(0);
       setPlaying(true);
@@ -1957,7 +2184,7 @@ export function AdminPromoVideoStudio() {
   return (
     <div className="space-y-4">
       <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 flex flex-col md:flex-row gap-5 items-center md:items-start">
-        {/* Crisp 9:16 Live Video Canvas Preview */}
+        {/* Crisp Live Video Canvas Preview */}
         <div
           onClick={() => {
             if (exporting) return;
@@ -1967,26 +2194,38 @@ export function AdminPromoVideoStudio() {
               handleTogglePlay();
             }
           }}
-          className="w-[260px] sm:w-[275px] shrink-0 aspect-[9/16] rounded-3xl overflow-hidden bg-black shadow-2xl border border-slate-800 relative cursor-pointer group"
+          className={`${
+            effectiveAspect === '16:9'
+              ? 'w-full md:w-[380px] aspect-video'
+              : 'w-[260px] sm:w-[275px] aspect-[9/16]'
+          } shrink-0 rounded-3xl overflow-hidden bg-black shadow-2xl border border-slate-800 relative cursor-pointer group`}
           title={muted ? 'Ovozni yoqish uchun bosing' : 'Ijro / Pauza'}
         >
           <canvas
             ref={canvasRef}
-            width={VIDEO_W}
-            height={VIDEO_H}
+            width={videoW}
+            height={videoH}
             className="w-full h-full block"
           />
 
           {!exporting && muted && (
             <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full bg-black/75 backdrop-blur-xs text-white text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap shadow-lg border border-white/15">
-              <VolumeX className="w-3.5 h-3.5 text-[#FA243C]" />
+              <VolumeX
+                className={`w-3.5 h-3.5 ${
+                  promoStyle === 'realistic' ? 'text-[#5B82FF]' : 'text-[#FA243C]'
+                }`}
+              />
               <span>Ovozni yoqish</span>
             </div>
           )}
 
           {exporting && (
             <div className="absolute inset-0 bg-black/75 flex flex-col items-center justify-center p-4 text-center text-white">
-              <Loader2 className="w-8 h-8 animate-spin mb-2 text-[#FA243C]" />
+              <Loader2
+                className={`w-8 h-8 animate-spin mb-2 ${
+                  promoStyle === 'realistic' ? 'text-[#5B82FF]' : 'text-[#FA243C]'
+                }`}
+              />
               <p className="text-xs font-bold">Video yozilmoqda...</p>
               <p className="text-sm font-mono tabular-nums mt-1">{exportProgress}%</p>
             </div>
@@ -1997,30 +2236,113 @@ export function AdminPromoVideoStudio() {
         <div className="flex-1 w-full space-y-4">
           <div>
             <div className="flex items-center gap-2">
-              <Film className="w-4 h-4 text-[#FA243C]" />
+              <Film
+                className={`w-4 h-4 ${
+                  promoStyle === 'realistic' ? 'text-[#1A4BFF]' : 'text-[#FA243C]'
+                }`}
+              />
               <h3 className="text-base font-bold text-slate-900">
                 TestScan Promo Video (Faqat Admin uchun)
               </h3>
             </div>
             <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-              Apple-uslubidagi 3D kadrlar, kamera OMR skaner, Titul A4 va Rasch tahlili bilan Reels / Shorts uchun 9:16 (1080×1920) HD reklama videosi.
+              {promoStyle === 'realistic'
+                ? `Real o‘qituvchi, telefon kamerasi bilan OMR skanerlash, imtihon xonasi, Rasch tahlili va Titul A4 chop etish kadrlari asosida ${effectiveAspect} (${videoW}×${videoH}) HD reklama videosi.`
+                : 'Apple-uslubidagi 3D kadrlar, kamera OMR skaner, Titul A4 va Rasch tahlili bilan Reels / Shorts uchun 9:16 (1080×1920) HD reklama videosi.'}
             </p>
+          </div>
+
+          {/* Style & Format Selector */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div className="space-y-1">
+              <p className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                Reklama uslubi
+              </p>
+              <div className="grid grid-cols-2 gap-1.5 bg-white p-1 rounded-xl border border-slate-200">
+                <button
+                  type="button"
+                  disabled={exporting}
+                  onClick={() => handleSelectStyle('realistic')}
+                  className={`min-h-[34px] px-2 rounded-lg text-xs font-bold transition-colors ${
+                    promoStyle === 'realistic'
+                      ? 'bg-[#1A4BFF] text-white shadow-xs'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Realistik Kino
+                </button>
+                <button
+                  type="button"
+                  disabled={exporting}
+                  onClick={() => handleSelectStyle('apple')}
+                  className={`min-h-[34px] px-2 rounded-lg text-xs font-bold transition-colors ${
+                    promoStyle === 'apple'
+                      ? 'bg-[#FA243C] text-white shadow-xs'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Apple 3D UI
+                </button>
+              </div>
+            </div>
+
+            {promoStyle === 'realistic' && (
+              <div className="space-y-1">
+                <p className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                  Video formati
+                </p>
+                <div className="grid grid-cols-2 gap-1.5 bg-white p-1 rounded-xl border border-slate-200">
+                  <button
+                    type="button"
+                    disabled={exporting}
+                    onClick={() => setAspectRatio('9:16')}
+                    className={`min-h-[34px] px-2 rounded-lg text-xs font-bold transition-colors ${
+                      aspectRatio === '9:16'
+                        ? 'bg-slate-900 text-white shadow-xs'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    9:16 Reels
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exporting}
+                    onClick={() => setAspectRatio('16:9')}
+                    className={`min-h-[34px] px-2 rounded-lg text-xs font-bold transition-colors ${
+                      aspectRatio === '16:9'
+                        ? 'bg-slate-900 text-white shadow-xs'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    16:9 Keng
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Quick Scene Chapters */}
           <div className="space-y-1.5">
             <p className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider flex items-center gap-1">
-              <Sparkles className="w-3 h-3 text-[#FA243C]" />
+              <Sparkles
+                className={`w-3 h-3 ${
+                  promoStyle === 'realistic' ? 'text-[#1A4BFF]' : 'text-[#FA243C]'
+                }`}
+              />
               <span>Sahnalar bo‘yicha tez ko‘rish</span>
             </p>
             <div className="flex flex-wrap gap-1.5">
-              {CHAPTERS.map((ch) => (
+              {activeChapters.map((ch) => (
                 <button
                   key={ch.label}
                   type="button"
                   disabled={exporting}
                   onClick={() => handleJumpToTime(ch.time)}
-                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-[11px] font-semibold text-slate-700 hover:border-[#FA243C] hover:text-[#FA243C] transition-colors disabled:opacity-50"
+                  className={`px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-[11px] font-semibold text-slate-700 transition-colors disabled:opacity-50 ${
+                    promoStyle === 'realistic'
+                      ? 'hover:border-[#1A4BFF] hover:text-[#1A4BFF]'
+                      : 'hover:border-[#FA243C] hover:text-[#FA243C]'
+                  }`}
                 >
                   {ch.label}
                 </button>
@@ -2045,24 +2367,138 @@ export function AdminPromoVideoStudio() {
             />
           </div>
 
+          {promoStyle === 'realistic' && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-xs font-bold text-slate-900">
+                      Tayyor jonli o‘zbekcha diktor ovozi + kino SFX ulangan
+                    </p>
+                    <p className="text-[11px] text-slate-600 mt-0.5">
+                      Erkak va ayol diktorlar gapiradi, kamera chirsillashi, lazer, Rasch ohangi, printer tovushi va musiqa avtomatik ijro etiladi — shunchaki ovozni yoqing yoki yuklab oling.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowScriptEditor((v) => !v)}
+                className="text-[11px] font-semibold text-[#1A4BFF] hover:underline inline-flex items-center gap-1"
+              >
+                {showScriptEditor ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                <span>{showScriptEditor ? 'Qo‘shimcha sozlamalarni yopish' : 'Ixtiyoriy: matn va subtitrni tahrirlash'}</span>
+              </button>
+
+              {showScriptEditor && (
+                <div className="space-y-2.5 pt-2 border-t border-emerald-200/70">
+                  {voiceScript.map((seg, idx) => (
+                    <div key={seg.id} className="space-y-0.5">
+                      <label className="text-[11px] font-semibold text-slate-600 block">
+                        {seg.label} ({seg.time.toFixed(1)}s)
+                      </label>
+                      <input
+                        type="text"
+                        value={seg.text}
+                        maxLength={240}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setVoiceScript((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, text: val } : item))
+                          );
+                        }}
+                        className="w-full min-h-[34px] px-2.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-[#1A4BFF]"
+                      />
+                    </div>
+                  ))}
+
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <select
+                      value={voiceName}
+                      disabled={generatingVoice || exporting}
+                      onChange={(e) =>
+                        setVoiceName(e.target.value as 'Puck' | 'Kore' | 'Fenrir' | 'Charon' | 'Zephyr')
+                      }
+                      className="min-h-[34px] px-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800"
+                      aria-label="Diktor ovozi turi"
+                    >
+                      <option value="Puck">Puck (Erkak, quvnoq)</option>
+                      <option value="Fenrir">Fenrir (Erkak, jiddiy)</option>
+                      <option value="Charon">Charon (Erkak, chuqur)</option>
+                      <option value="Kore">Kore (Ayol, aniq)</option>
+                      <option value="Zephyr">Zephyr (Ayol, mayin)</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={generatingVoice || exporting}
+                      onClick={handleGenerateVoiceover}
+                      className="min-h-[34px] px-3 rounded-lg bg-[#1A4BFF] text-white text-xs font-bold hover:bg-[#1439CC] disabled:opacity-60 inline-flex items-center gap-1.5"
+                    >
+                      {generatingVoice ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Yaratilmoqda...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Mic className="w-3.5 h-3.5" />
+                          <span>Tahrirlangan matnni ovozlash</span>
+                        </>
+                      )}
+                    </button>
+                    {rawVoiceClips.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRawVoiceClips([]);
+                          setVoiceNotice(null);
+                          setVoiceError(null);
+                          if (!muted) startLiveAudioFrom(playTimeRef.current, true, []);
+                        }}
+                        className="min-h-[34px] px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                      >
+                        Asl tayyor ovozga qaytish
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {voiceNotice && (
+                <p className="text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                  {voiceNotice}
+                </p>
+              )}
+              {voiceError && (
+                <p className="text-[11px] font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                  {voiceError}
+                </p>
+              )}
+            </div>
+          )}
+
           {/* Scrubber Bar */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500">
-              <span ref={timeLabelRef}>1.3s</span>
-              <span>{TOTAL_DURATION_S.toFixed(1)}s</span>
+              <span ref={timeLabelRef}>0.4s</span>
+              <span>{totalDuration.toFixed(1)}s</span>
             </div>
             <input
               ref={rangeRef}
               type="range"
               min={0}
-              max={TOTAL_DURATION_S}
+              max={totalDuration}
               step={0.05}
-              defaultValue={1.25}
+              defaultValue={0.4}
               disabled={exporting}
               onChange={(e) => {
                 handleJumpToTime(Number(e.target.value));
               }}
-              className="w-full accent-[#FA243C] cursor-pointer"
+              className={`w-full cursor-pointer ${
+                promoStyle === 'realistic' ? 'accent-[#1A4BFF]' : 'accent-[#FA243C]'
+              }`}
               aria-label="Video vaqti"
             />
           </div>
@@ -2095,7 +2531,9 @@ export function AdminPromoVideoStudio() {
               onClick={handleToggleMute}
               className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 ${
                 !muted
-                  ? 'bg-[#FA243C]/10 border-[#FA243C]/40 text-[#FA243C]'
+                  ? promoStyle === 'realistic'
+                    ? 'bg-[#1A4BFF]/10 border-[#1A4BFF]/40 text-[#1A4BFF]'
+                    : 'bg-[#FA243C]/10 border-[#FA243C]/40 text-[#FA243C]'
                   : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
               }`}
               aria-pressed={!muted}
@@ -2109,7 +2547,11 @@ export function AdminPromoVideoStudio() {
             type="button"
             disabled={exporting}
             onClick={handleExportVideo}
-            className="w-full min-h-[46px] px-4 rounded-xl bg-[#FA243C] text-white text-xs sm:text-sm font-bold hover:bg-[#e11d48] disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2 shadow-sm"
+            className={`w-full min-h-[46px] px-4 rounded-xl text-white text-xs sm:text-sm font-bold disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2 shadow-sm ${
+              promoStyle === 'realistic'
+                ? 'bg-[#1A4BFF] hover:bg-[#1439CC]'
+                : 'bg-[#FA243C] hover:bg-[#e11d48]'
+            }`}
           >
             {exporting ? (
               <>
@@ -2119,7 +2561,7 @@ export function AdminPromoVideoStudio() {
             ) : (
               <>
                 <Download className="w-4 h-4" />
-                <span>Videoni yuklab olish (1080×1920 HD)</span>
+                <span>Videoni yuklab olish ({videoW}×{videoH} HD)</span>
               </>
             )}
           </button>

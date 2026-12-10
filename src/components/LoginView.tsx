@@ -22,21 +22,25 @@ export type AuthPromptReason = 'trial_exhausted' | 'manual_login' | 'promo_requi
 
 interface LoginViewProps {
   needsAdminSetup: boolean;
+  hasDatabase?: boolean;
   isModal?: boolean;
   reason?: AuthPromptReason;
   telegramContact?: string;
   guestTrialLimit?: number;
   onClose?: () => void;
+  onAdminAlreadyExists?: () => void;
   onAuthenticated: (token: string, user: PublicUser, telegramContact?: string) => void;
 }
 
 export function LoginView({
   needsAdminSetup,
+  hasDatabase = true,
   isModal = false,
   reason = 'manual_login',
   telegramContact = '',
   guestTrialLimit = 3,
   onClose,
+  onAdminAlreadyExists,
   onAuthenticated,
 }: LoginViewProps) {
   const [code, setCode] = useState(needsAdminSetup ? 'ADMIN01' : '');
@@ -115,6 +119,9 @@ export function LoginView({
       });
       const data = await res.json();
       if (!res.ok) {
+        if (needsAdminSetup && res.status === 409) {
+          onAdminAlreadyExists?.();
+        }
         if (data?.code === 'PROMO_REQUIRED' || data?.field === 'promo') {
           setPromoRequiredHighlight(true);
           promoInputRef.current?.focus();
@@ -136,8 +143,16 @@ export function LoginView({
   const formContent = (
     <form onSubmit={handleSubmit} className="space-y-4">
       {needsAdminSetup && (
-        <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 text-xs text-emerald-900 leading-relaxed">
-          Tizimda hali admin yaratilmagan. O‘zingiz uchun admin kodi va parol o‘rnating — keyinchalik boshqa foydalanuvchilarga login, parol va promokodni faqat siz bera olasiz.
+        <div className="space-y-2">
+          <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 text-xs text-emerald-900 leading-relaxed">
+            Tizimda hali admin yaratilmagan. O‘zingiz uchun admin kodi va parol o‘rnating — keyinchalik boshqa foydalanuvchilarga login, parol va promokodni faqat siz bera olasiz.
+          </div>
+          {hasDatabase === false && (
+            <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-[11px] text-amber-900 leading-relaxed">
+              <strong>Muhim eslatma:</strong> Serverga <code>DATABASE_URL</code> (PostgreSQL) yoki{' '}
+              <code>ADMIN_PASSCODE</code> ulanmagan ko‘rinadi. Render uxlab qayta uyg‘onganda admin hisobi o‘chib ketmasligi uchun Render Environment bo‘limiga <code>DATABASE_URL</code> (Neon) va <code>ADMIN_PASSCODE</code> kiriting.
+            </div>
+          )}
         </div>
       )}
 

@@ -40,7 +40,25 @@ const DATA_DIR = path.resolve(__dirname, 'data');
 const IMAGES_DIR = path.resolve(DATA_DIR, 'images');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
-const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
+function normalizeDatabaseUrl(raw: string): string {
+  let s = raw.trim();
+  if (!s) return '';
+  if (/^DATABASE_URL\s*=/i.test(s)) {
+    s = s.replace(/^DATABASE_URL\s*=/i, '').trim();
+  }
+  if (/^psql\s+/i.test(s)) {
+    s = s.replace(/^psql\s+/i, '').trim();
+  }
+  if (
+    (s.startsWith("'") && s.endsWith("'")) ||
+    (s.startsWith('"') && s.endsWith('"'))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+const DATABASE_URL = normalizeDatabaseUrl(process.env.DATABASE_URL || '');
 const INVALID_PG_HOSTS = new Set([
   'base',
   'host',
@@ -84,7 +102,8 @@ function createValidatedPgPool(rawUrl: string): Pool | null {
 
   const pool = new Pool({
     connectionString: rawUrl,
-    connectionTimeoutMillis: 4000,
+    connectionTimeoutMillis: 15000,
+    idleTimeoutMillis: 30000,
     ssl: isLocalHost ? false : { rejectUnauthorized: false },
   });
   pool.on('error', (err) => {
@@ -786,6 +805,8 @@ function readDbFromDisk(): DatabaseState {
 
 let cachedDbState: DatabaseState | null = null;
 let pgWriteChain: Promise<void> = Promise.resolve();
+let lastPgUpdatedAtMs = 0;
+let lastPgCheckAtMs = 0;
 
 async function initStorage(): Promise<void> {
   ensureStorage();
@@ -796,43 +817,113 @@ async function initStorage(): Promise<void> {
     return;
   }
 
-  try {
-    await pgPool.query(`
-      CREATE TABLE IF NOT EXISTS testscan_state (
-        id TEXT PRIMARY KEY,
-        payload JSONB NOT NULL,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-      CREATE TABLE IF NOT EXISTS testscan_images (
-        filename TEXT PRIMARY KEY,
-        mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
-        data BYTEA NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-    `);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      await pgPool.query(`
+        CREATE TABLE IF NOT EXISTS testscan_state (
+          id TEXT PRIMARY KEY,
+          payload JSONB NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS testscan_images (
+          filename TEXT PRIMARY KEY,
+          mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
+          data BYTEA NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
 
-    const existingRes = await pgPool.query<{ payload: Partial<DatabaseState> }>(
-      `SELECT payload FROM testscan_state WHERE id = 'main' LIMIT 1`
-    );
+      const existingRes = await pgPool.query<{
+        payload: Partial<DatabaseState>;
+        updated_at: Date | string;
+      }>(`SELECT payload, updated_at FROM testscan_state WHERE id = 'main' LIMIT 1`);
 
-    if (existingRes.rows.length > 0) {
-      const normalized = normalizeDatabaseState(existingRes.rows[0].payload);
-      cachedDbState = normalized;
-      fs.writeFileSync(DB_FILE, JSON.stringify(normalized, null, 2), 'utf-8');
-      console.log('Loaded TestScan state from PostgreSQL.');
-    } else {
+      if (existingRes.rows.length > 0) {
+        const normalized = normalizeDatabaseState(existingRes.rows[0].payload);
+        const rowUpdatedMs = new Date(existingRes.rows[0].updated_at).getTime() || Date.now();
+        const pgEmpty =
+          normalized.users.length === 0 &&
+          normalized.tests.length === 0 &&
+          normalized.promo_codes.length === 0;
+        const diskHasUsers = diskState.users.length > 0 || diskState.tests.length > 0;
+
+        if (pgEmpty && diskHasUsers) {
+          cachedDbState = diskState;
+          const upRes = await pgPool.query<{ updated_at: Date | string }>(
+            `UPDATE testscan_state SET payload = $1::jsonb, updated_at = NOW() WHERE id = 'main' RETURNING updated_at`,
+            [JSON.stringify(diskState)]
+          );
+          lastPgUpdatedAtMs =
+            new Date(upRes.rows[0]?.updated_at ?? Date.now()).getTime() || Date.now();
+          console.log('Seeded empty PostgreSQL state from local storage.');
+        } else {
+          cachedDbState = normalized;
+          lastPgUpdatedAtMs = rowUpdatedMs;
+          fs.writeFileSync(DB_FILE, JSON.stringify(normalized, null, 2), 'utf-8');
+          console.log('Loaded TestScan state from PostgreSQL.');
+        }
+      } else {
+        cachedDbState = diskState;
+        const insRes = await pgPool.query<{ updated_at: Date | string }>(
+          `INSERT INTO testscan_state (id, payload, updated_at)
+           VALUES ('main', $1::jsonb, NOW())
+           ON CONFLICT (id) DO UPDATE SET updated_at = testscan_state.updated_at
+           RETURNING updated_at`,
+          [JSON.stringify(diskState)]
+        );
+        lastPgUpdatedAtMs =
+          new Date(insRes.rows[0]?.updated_at ?? Date.now()).getTime() || Date.now();
+        console.log('Initialized PostgreSQL state from local storage.');
+      }
+      lastPgCheckAtMs = Date.now();
+      return;
+    } catch (err) {
+      if (attempt < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        continue;
+      }
+      disablePgPool(err);
       cachedDbState = diskState;
-      await pgPool.query(
-        `INSERT INTO testscan_state (id, payload, updated_at)
-         VALUES ('main', $1::jsonb, NOW())
-         ON CONFLICT (id) DO NOTHING`,
-        [JSON.stringify(diskState)]
-      );
-      console.log('Initialized PostgreSQL state from local storage.');
+    }
+  }
+}
+
+async function syncStateFromPg(force = false): Promise<void> {
+  const activePool = pgPool;
+  if (!activePool) return;
+  const now = Date.now();
+  if (!force && now - lastPgCheckAtMs < 1200) return;
+
+  try {
+    await pgWriteChain;
+    const metaRes = await activePool.query<{ updated_at: Date | string }>(
+      `SELECT updated_at FROM testscan_state WHERE id = 'main' LIMIT 1`
+    );
+    lastPgCheckAtMs = Date.now();
+    if (metaRes.rows.length === 0) return;
+    const remoteUpdatedMs = new Date(metaRes.rows[0].updated_at).getTime() || 0;
+    if (!force && remoteUpdatedMs <= lastPgUpdatedAtMs) return;
+
+    const fullRes = await activePool.query<{
+      payload: Partial<DatabaseState>;
+      updated_at: Date | string;
+    }>(`SELECT payload, updated_at FROM testscan_state WHERE id = 'main' LIMIT 1`);
+    if (fullRes.rows.length > 0) {
+      const normalized = normalizeDatabaseState(fullRes.rows[0].payload);
+      cachedDbState = normalized;
+      lastPgUpdatedAtMs = new Date(fullRes.rows[0].updated_at).getTime() || remoteUpdatedMs;
+      fs.writeFileSync(DB_FILE, JSON.stringify(normalized, null, 2), 'utf-8');
     }
   } catch (err) {
-    disablePgPool(err);
-    cachedDbState = diskState;
+    console.warn('PostgreSQL sync warning:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function flushPgWrites(): Promise<void> {
+  try {
+    await pgWriteChain;
+  } catch {
+    // handled inside writeDb chain
   }
 }
 
@@ -855,12 +946,19 @@ function writeDb(state: DatabaseState): void {
     pgWriteChain = pgWriteChain
       .then(async () => {
         if (pgPool !== activePool) return;
-        await activePool.query(
+        const res = await activePool.query<{ updated_at: Date | string }>(
           `INSERT INTO testscan_state (id, payload, updated_at)
            VALUES ('main', $1::jsonb, NOW())
-           ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+           ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
+           RETURNING updated_at`,
           [serialized]
         );
+        if (res.rows[0]?.updated_at) {
+          lastPgUpdatedAtMs = new Date(res.rows[0].updated_at).getTime() || Date.now();
+        } else {
+          lastPgUpdatedAtMs = Date.now();
+        }
+        lastPgCheckAtMs = Date.now();
       })
       .catch((err) => {
         console.warn('PostgreSQL writeDb warning:', err instanceof Error ? err.message : String(err));
@@ -1408,7 +1506,8 @@ async function startServer(): Promise<void> {
   };
 
   // Auth status & first-run check
-  app.get('/api/auth/status', (req, res) => {
+  app.get('/api/auth/status', async (req, res) => {
+    await syncStateFromPg();
     const db = readDb();
     const { user } = resolveAuthContext(req, db);
     const trial = readGuestTrial(req);
@@ -1416,6 +1515,7 @@ async function startServer(): Promise<void> {
       authenticated: Boolean(user),
       user,
       needsAdminSetup: !hasAdminAccount(db),
+      hasDatabase: Boolean(pgPool),
       telegramContact: db.telegram_contact,
       guestTrialUsed: trial.used,
       guestTrialLimit: GUEST_TRIAL_MAX_SCANS,
@@ -1423,13 +1523,14 @@ async function startServer(): Promise<void> {
   });
 
   // One-time first-run admin account setup (locked once claimed or when ADMIN_PASSCODE is set)
-  app.post('/api/auth/setup-admin', (req, res) => {
+  app.post('/api/auth/setup-admin', async (req, res) => {
     const ip = req.ip || 'unknown';
     if (!checkAuthRateLimit(ip)) {
       res.status(429).json({ error: 'Juda ko‘p urinish. Biroz kutib qayta urining.' });
       return;
     }
 
+    await syncStateFromPg(true);
     const db = readDb();
     if (hasAdminAccount(db)) {
       res.status(409).json({ error: 'Admin hisobi allaqachon yaratilgan.' });
@@ -1474,6 +1575,7 @@ async function startServer(): Promise<void> {
       tv: adminUser.token_version,
       exp: Date.now() + TOKEN_TTL_MS,
     });
+    await flushPgWrites();
 
     res.status(201).json({
       token,
@@ -1482,13 +1584,14 @@ async function startServer(): Promise<void> {
   });
 
   // Login strictly with assigned Code + Password (with atomic Promo Code activation when required)
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const ip = req.ip || 'unknown';
     if (!checkAuthRateLimit(ip)) {
       res.status(429).json({ error: 'Juda ko‘p noto‘g‘ri urinish. Biroz kutib qayta urining.' });
       return;
     }
 
+    await syncStateFromPg();
     const code = normalizeUserCode(req.body?.code);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const rawPromo = typeof req.body?.promo_code === 'string' ? req.body.promo_code : '';
@@ -1522,6 +1625,7 @@ async function startServer(): Promise<void> {
         tv: 1,
         exp: Date.now() + TOKEN_TTL_MS,
       });
+      await flushPgWrites();
       res.json({ token, user: envAdminUser, telegramContact: db.telegram_contact });
       return;
     }
@@ -1610,6 +1714,7 @@ async function startServer(): Promise<void> {
       tv: user.token_version,
       exp: Date.now() + TOKEN_TTL_MS,
     });
+    await flushPgWrites();
 
     res.json({
       token,
@@ -1635,7 +1740,8 @@ async function startServer(): Promise<void> {
   });
 
   // Admin-only user management endpoints
-  app.get('/api/admin/users', requireAuth, requireAdmin, (_req, res) => {
+  app.get('/api/admin/users', requireAuth, requireAdmin, async (_req, res) => {
+    await syncStateFromPg();
     const db = readDb();
     const users = [...db.users]
       .sort((a, b) => {
@@ -1650,7 +1756,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
+  app.post('/api/admin/users', requireAuth, requireAdmin, async (req, res) => {
     const code = normalizeUserCode(req.body?.code);
     const fullName = typeof req.body?.full_name === 'string' ? req.body.full_name.trim().slice(0, 80) : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -1668,6 +1774,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    await syncStateFromPg(true);
     const db = readDb();
     if (
       (ENV_ADMIN_PASSCODE && code === ENV_ADMIN_CODE) ||
@@ -1692,12 +1799,14 @@ async function startServer(): Promise<void> {
 
     db.users.push(newUser);
     writeDb(db);
+    await flushPgWrites();
 
     res.status(201).json({ user: toPublicUser(newUser) });
   });
 
-  app.patch('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {
+  app.patch('/api/admin/users/:id', requireAuth, requireAdmin, async (req, res) => {
     const authUser = (req as express.Request & { authUser: PublicUser }).authUser;
+    await syncStateFromPg(true);
     const db = readDb();
     const target = db.users.find((u) => u.id === req.params.id);
     if (!target) {
@@ -1752,10 +1861,11 @@ async function startServer(): Promise<void> {
     }
 
     writeDb(db);
+    await flushPgWrites();
     res.json({ user: toPublicUser(target) });
   });
 
-  app.patch('/api/admin/credentials', requireAuth, requireAdmin, (req, res) => {
+  app.patch('/api/admin/credentials', requireAuth, requireAdmin, async (req, res) => {
     const authUser = (req as express.Request & { authUser: PublicUser }).authUser;
     const currentPassword =
       typeof req.body?.current_password === 'string' ? req.body.current_password : '';
@@ -1778,6 +1888,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    await syncStateFromPg(true);
     const db = readDb();
     let targetAdmin =
       authUser.id === 'env-admin'
@@ -1846,6 +1957,7 @@ async function startServer(): Promise<void> {
       tv: targetAdmin.token_version,
       exp: Date.now() + TOKEN_TTL_MS,
     });
+    await flushPgWrites();
 
     res.json({
       token,
@@ -1855,13 +1967,14 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.delete('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {
+  app.delete('/api/admin/users/:id', requireAuth, requireAdmin, async (req, res) => {
     const authUser = (req as express.Request & { authUser: PublicUser }).authUser;
     if (req.params.id === authUser.id) {
       res.status(400).json({ error: 'O‘z admin hisobingizni o‘chira olmaysiz.' });
       return;
     }
 
+    await syncStateFromPg(true);
     const db = readDb();
     const target = db.users.find((u) => u.id === req.params.id);
     if (!target) {
@@ -1873,6 +1986,7 @@ async function startServer(): Promise<void> {
     db.sessions = db.sessions.filter((s) => s.uid !== req.params.id);
     delete db.user_settings[req.params.id];
     writeDb(db);
+    await flushPgWrites();
     res.json({ deleted: true });
   });
 

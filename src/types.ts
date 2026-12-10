@@ -66,6 +66,7 @@ export interface AuthStatusResponse {
   authenticated: boolean;
   user: PublicUser | null;
   needsAdminSetup: boolean;
+  hasDatabase?: boolean;
   telegramContact?: string;
   guestTrialUsed?: number;
   guestTrialLimit?: number;

@@ -144,6 +144,7 @@ export default function App() {
   const [showSubscriptionModal, setShowSubscriptionModal] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
+  const [hasDatabase, setHasDatabase] = useState(true);
   const [authModalReason, setAuthModalReason] = useState<AuthPromptReason>('manual_login');
   const [guestTrialUsed, setGuestTrialUsedState] = useState(0);
   const [guestTrialLimit, setGuestTrialLimit] = useState(GUEST_TRIAL_LIMIT);
@@ -213,6 +214,9 @@ export default function App() {
       if (res.ok) {
         const data = (await res.json()) as AuthStatusResponse;
         setNeedsAdminSetup(Boolean(data.needsAdminSetup));
+        if (typeof data.hasDatabase === 'boolean') {
+          setHasDatabase(data.hasDatabase);
+        }
         if (typeof data.telegramContact === 'string') {
           setTelegramContact(data.telegramContact);
         }
@@ -577,6 +581,9 @@ export default function App() {
         if (!res.ok) return;
         const data = (await res.json()) as AuthStatusResponse;
         setNeedsAdminSetup(Boolean(data.needsAdminSetup));
+        if (typeof data.hasDatabase === 'boolean') {
+          setHasDatabase(data.hasDatabase);
+        }
         if (typeof data.telegramContact === 'string') {
           setTelegramContact(data.telegramContact);
         }
@@ -1773,10 +1780,12 @@ export default function App() {
       {showAuthModal && !currentUser && (
         <LoginView
           needsAdminSetup={needsAdminSetup}
+          hasDatabase={hasDatabase}
           isModal={true}
           reason={authModalReason}
           telegramContact={telegramContact}
           guestTrialLimit={guestTrialLimit}
+          onAdminAlreadyExists={() => setNeedsAdminSetup(false)}
           onClose={() => {
             resumeScanAfterAuthRef.current = false;
             setShowAuthModal(false);
